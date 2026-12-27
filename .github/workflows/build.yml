@@ -82,20 +82,28 @@ jobs:
           }
           @{ bundle = @{ windows = @{ certificateThumbprint = $cert.Thumbprint; digestAlgorithm = 'sha256'; timestampUrl = 'http://timestamp.digicert.com' } } } |
             ConvertTo-Json -Depth 5 | Out-File sign.json -Encoding utf8NoBOM
-          'SIGN_ARGS=--config sign.json' | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "SIGN_ARGS=--config sign.json`nSIGN_THUMBPRINT=$($cert.Thumbprint)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build app + installer
         run: npx -y @tauri-apps/cli@2 build ${{ env.SIGN_ARGS }}
 
-      - name: Check signatures
+      # The bundler signs the installer and the exe inside it, but puts the
+      # unsigned exe back into target/release, so the portable one is ours.
+      - name: Sign the portable exe and check signatures
         if: env.SIGN_ARGS != ''
         shell: pwsh
         run: |
-          foreach ($f in @(Get-Item src-tauri/target/release/whatsinside.exe) + @(Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe)) {
-            $s = Get-AuthenticodeSignature $f.FullName
-            "$($f.Name): $($s.Status) · $($s.SignerCertificate.Subject)"
-            if (-not $s.SignerCertificate) { throw "$($f.Name) nie je podpísaný" }
-            if ('${{ inputs.test_signing }}' -ne 'true' -and $s.Status -ne 'Valid') { throw "Podpis $($f.Name) neplatí: $($s.Status)" }
+          $exe = 'src-tauri/target/release/whatsinside.exe'
+          $setup = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64\signtool.exe' | Sort-Object FullName | Select-Object -Last 1
+          & $signtool.FullName sign /fd sha256 /sha1 $env:SIGN_THUMBPRINT /tr http://timestamp.digicert.com /td sha256 $exe
+          if ($LASTEXITCODE) { throw 'Podpísanie prenosnej verzie zlyhalo' }
+          7z x $setup.FullName "-o$env:RUNNER_TEMP\inst" whatsinside.exe -y | Out-Null
+          foreach ($f in $exe, $setup.FullName, "$env:RUNNER_TEMP\inst\whatsinside.exe") {
+            $s = Get-AuthenticodeSignature $f
+            "$f · $($s.Status) · $($s.SignerCertificate.Subject)"
+            if ($s.SignerCertificate.Thumbprint -ne $env:SIGN_THUMBPRINT) { throw "$f nie je podpísaný" }
+            if ('${{ inputs.test_signing }}' -ne 'true' -and $s.Status -ne 'Valid') { throw "Podpis neplatí: $($s.Status)" }
           }
 
       - name: Size check

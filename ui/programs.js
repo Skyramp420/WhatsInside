@@ -125,20 +125,28 @@ function showLeftovers(L) {
   pg.left = L;
   const body = $('#progBody'), bad = L.res.filter((r) => !r.ok);
   const kinds = Object.keys(LKIND).filter((k) => L.items.some((i) => i.kind === k));
+  // Data of the apps may hold projects or saves, so it takes a click of its own.
+  const data = L.items.filter((i) => i.data);
   body.innerHTML = `<div class="card sdone land"><div class="sdone-top">${ring(1, L.res.length && bad.length === L.res.length ? 'bad' : 'ok')}<div><b>${esc(L.title)}</b>
       <span>${L.items.length ? `Našiel som ${L.items.length} ${plural(L.items.length, 'zvyšok', 'zvyšky', 'zvyškov')} (${bytes(L.items.reduce((a, i) => a + i.size, 0))}). Predvybrané sú len tie, ktorými som si istý.` : L.old ? 'Všetko, čo som našiel, patrí niečomu, čo ešte máš.' : L.res.some((r) => r.ok) ? 'Nezostalo po ňom nič.' : ''}</span></div></div>
     ${bad.length ? `<div class="srun-list done">${bad.map((r) => `<div class="sri bad"><span class="ck">${ICON.x}</span>${ICON.app}<span>${esc(r.label)}<em>${esc(r.error)}</em></span></div>`).join('')}</div>` : ''}</div>
     ${kinds.map((k) => `<h3 class="cat">${ICON[LKIND[k][1]]}${LKIND[k][0]}</h3><div class="card list">${L.items.map((i, n) => (i.kind === k ? `<label class="arow lfrow"><input type="checkbox" data-n="${n}" ${i.sure === 'sure' ? 'checked' : ''}><div style="min-width:0"><div class="t">${esc(i.title)}${SURE[i.sure]}${i.program && L.res.length > 1 ? `<span class="badge">${esc(i.program)}</span>` : ''}</div><div class="a">${esc(i.why)}</div><div class="c">${esc(i.value ? `${i.path} → ${i.value}` : i.path)}</div></div><span class="num">${i.size ? bytes(i.size) : ''}</span>${i.kind === 'folder' ? `<button class="btn icon ghost rv" title="Ukázať v Prieskumníkovi">${ICON.reveal}</button>` : '<span></span>'}</label>` : '')).join('')}</div>`).join('')}
-    <div class="setupbar lit"><div class="sbsum" id="lfSum"></div><div class="selacts"><button class="btn" id="lfBack">${L.items.length ? 'Nechať tak' : 'Späť na programy'}</button>${L.items.length ? `<button class="btn danger" id="lfGo">${ICON.broom}Odstrániť vybrané</button>` : ''}</div></div>`;
+    <div class="setupbar lit"><div class="sbsum" id="lfSum"></div><div class="selacts">${data.length ? '<button class="btn small ghost" id="lfData"></button>' : ''}<button class="btn" id="lfBack">${L.items.length ? 'Nechať tak' : 'Späť na programy'}</button>${L.items.length ? `<button class="btn danger" id="lfGo">${ICON.broom}Odstrániť vybrané</button>` : ''}</div></div>`;
   $('#main').scrollTop = 0;
   const back = () => { pg.left = null; pg.list = null; loadPrograms(); };
   $('#lfBack').onclick = back;
   $$('.rv', body).forEach((b) => (b.onclick = (e) => { e.preventDefault(); invoke('reveal_path', { path: L.items[+$('input', b.closest('.lfrow')).dataset.n].path }).catch((x) => toast(String(x), 'err')); }));
   if (!L.items.length) return;
   const picked = () => $$('input[data-n]:checked', body).map((c) => L.items[+c.dataset.n]);
-  const sum = () => { const p = picked(); $('#lfSum').innerHTML = `<span>${ICON.check}<b class="num">${p.length}</b> z ${L.items.length}</span><span><b class="num">${bytes(p.reduce((a, i) => a + i.size, 0))}</b></span><span class="dim">Priečinky idú do Koša, registre a služby sa najprv zálohujú.</span>`; $('#lfGo').disabled = !p.length; };
+  const sum = () => { const p = picked(); $('#lfSum').innerHTML = `<span>${ICON.check}<b class="num">${p.length}</b> z ${L.items.length}</span><span><b class="num">${bytes(p.reduce((a, i) => a + i.size, 0))}</b></span><span class="dim">Priečinky idú do Koša, registre a služby sa najprv zálohujú.</span>`; $('#lfGo').disabled = !p.length;
+    if (data.length) $('#lfData').textContent = data.every((i) => p.includes(i)) ? 'Bez dát appiek' : 'Vybrať aj dáta appiek'; };
   $$('input[data-n]', body).forEach((c) => (c.onchange = sum));
   sum();
+  if (data.length) $('#lfData').onclick = () => {
+    const on = !data.every((i) => picked().includes(i));
+    $$('input[data-n]', body).forEach((c) => { if (L.items[+c.dataset.n].data) c.checked = on; });
+    sum();
+  };
   $('#lfGo').onclick = () => removeLeftovers(picked(), back);
 }
 

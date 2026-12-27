@@ -100,7 +100,8 @@ fn uninstall_and_leftovers_end_to_end() {
     let found = leftovers::find(&[p]);
     let has = |kind: &str, end: &str| found.iter().any(|i| i.kind == kind && i.sure == "sure" && i.path.to_lowercase().ends_with(&end.to_lowercase()));
     assert!(has("folder", &format!(r"Programs\{name}")), "{found:#?}");
-    assert!(has("folder", &format!(r"Roaming\{name}")), "{found:#?}");
+    // Its data is found, but nobody picks it for the user.
+    assert!(!has("folder", &format!(r"Roaming\{name}")) && found.iter().any(|i| i.data && i.sure == "maybe" && i.path.eq_ignore_ascii_case(&data.to_string_lossy())), "{found:#?}");
     assert!(has("reg", &format!(r"HKCU\SOFTWARE\{name}")), "{found:#?}");
     assert!(found.iter().any(|i| i.kind == "value" && i.value == name), "{found:#?}");
     assert!(!found.iter().any(|i| i.path.contains("Other")), "{found:#?}");

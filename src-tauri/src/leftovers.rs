@@ -4,7 +4,7 @@
 //! Every find says how sure we are:
 //! - "sure": it pointed into the program's own folder, or carries its exact name
 //! - "likely": carries the name of its folder or exe
-//! - "maybe": could be useful (saved games, portable apps), never pre-selected
+//! - "maybe": could be useful (saved games, projects, portable apps), never pre-selected
 //!
 //! Folders go to the Recycle Bin, registry keys, services and tasks are
 //! exported to `%LOCALAPPDATA%\WhatsInside\backup` first. Nothing that a
@@ -31,6 +31,8 @@ pub struct Item {
     pub sure: String,
     /// The program it belonged to, "" for old finds.
     pub program: String,
+    /// Settings and data of the app, which can hold the user's own work.
+    pub data: bool,
     /// Confirmed by the user when it doesn't fit into the Recycle Bin.
     pub permanent: bool,
 }
@@ -267,13 +269,18 @@ pub fn find_folders(p: &Program, names: &Names, others: &[Names], installed: &[P
         if in_use(&path) || out.iter().any(|i| inside(&path, &i.path)) {
             return;
         }
-        // Saved games and settings are worth a second thought.
-        let (sure, why) = match (user, p.role.as_str()) {
+        let info = crate::storage::folder_info(Path::new(&path));
+        // AppData isn't just settings: DaVinci Resolve keeps its project
+        // database there, browsers their passwords, chat apps the messages.
+        // Games leave saves and mods in their own folder too.
+        let data = info.files > 0 && (user || p.role == "game");
+        let (sure, why) = match (data, p.role.as_str()) {
             (true, "game") => ("maybe", "Môžu tu byť uložené pozície a nastavenia hry."),
-            (true, _) => (sure, "Nastavenia a dáta appky."),
+            (true, _) => ("maybe", "Nastavenia a dáta appky. Môžu tu byť aj tvoje projekty, heslá alebo správy."),
+            _ if info.files == 0 => (sure, "Prázdny priečinok."),
             _ => (sure, "Priečinok programu."),
         };
-        out.push(Item { kind: "folder".into(), size: crate::storage::folder_size(Path::new(&path)), title: path.rsplit(['\\', '/']).next().unwrap_or("").into(), path, why: why.into(), sure: sure.into(), program: p.name.clone(), ..Default::default() });
+        out.push(Item { kind: "folder".into(), data, size: info.size, title: path.rsplit(['\\', '/']).next().unwrap_or("").into(), path, why: why.into(), sure: sure.into(), program: p.name.clone(), ..Default::default() });
     };
     if let Some(d) = p.dir.as_deref().filter(|d| !generic_dir(d) && Path::new(d).is_dir()) {
         add(d.to_string(), "sure", false);
@@ -762,7 +769,12 @@ mod tests {
         let p = prog("OldApp 3.1", "", None);
         let roots = [(pf.clone(), false), (ad.clone(), true)];
         let f = find_folders(&p, &names_of(&p), &[names_of(&keep)], &[keep.clone()], &roots);
-        assert_eq!(f.iter().map(|i| (i.title.as_str(), i.sure.as_str(), i.size)).collect::<Vec<_>>(), [("OldApp", "sure", 2)]);
+        assert_eq!(f.iter().map(|i| (i.title.as_str(), i.sure.as_str(), i.size)).collect::<Vec<_>>(), [("OldApp", "maybe", 2)]);
+        assert!(f[0].data);
+        // An empty folder holds nothing to lose.
+        let _ = std::fs::remove_file(ad.join("OldApp/settings.json"));
+        assert_eq!(find_folders(&p, &names_of(&p), &[], &[], &roots)[0].sure, "sure");
+        std::fs::write(ad.join("OldApp/settings.json"), b"{}").unwrap();
         // A game's data may hold saves.
         let g = Program { role: "game".into(), ..p.clone() };
         assert_eq!(find_folders(&g, &names_of(&g), &[], &[], &roots)[0].sure, "maybe");

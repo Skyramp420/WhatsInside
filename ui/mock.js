@@ -98,10 +98,10 @@
     PR('HKLM64|VC', 'Microsoft Visual C++ 2015-2022 Redistributable (x64)', 'Microsoft Corporation', '14.44', 25 * MB, null, { role: 'runtime', kind: 'other' }),
     PR('HKLM64|NV', 'NVIDIA Ovládač grafiky 591.44', 'NVIDIA Corporation', '591.44', 1.1 * GB, null, { role: 'driver', kind: 'other', quiet: false }),
   ];
-  const LF = (kind, path, title, why, size, sure, program = '', value = '') => ({ kind, path, value, title, why, size, sure, program, permanent: false });
+  const LF = (kind, path, title, why, size, sure, program = '', value = '') => ({ kind, path, value, title, why, size, sure, program, data: kind === 'folder' && sure === 'maybe', permanent: false });
   const mockLeft = (n) => [
     LF('folder', `C:\\Program Files\\${n}`, n, 'Priečinok programu.', 120 * MB, 'sure', n),
-    LF('folder', `C:\\Users\\Alex\\AppData\\Roaming\\${n}`, n, 'Nastavenia a dáta appky.', 640 * MB, 'sure', n),
+    LF('folder', `C:\\Users\\Alex\\AppData\\Roaming\\${n}`, n, 'Nastavenia a dáta appky. Môžu tu byť aj tvoje projekty, heslá alebo správy.', 640 * MB, 'maybe', n),
     LF('folder', `C:\\Users\\Alex\\Documents\\My Games`, 'My Games', 'Môžu tu byť uložené pozície a nastavenia hry.', 80 * MB, 'maybe', n),
     LF('reg', `HKCU\\SOFTWARE\\${n}`, n, 'Nastavenia programu v registri.', 0, 'sure', n),
     LF('task', `\\${n} Update`, `${n} Update`, 'Spúšťa updater.exe, čo už neexistuje.', 0, 'sure', n),

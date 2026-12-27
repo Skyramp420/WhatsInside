@@ -24,6 +24,7 @@ mod games;
 mod gpu;
 mod guard;
 mod hw;
+mod lang;
 mod known;
 mod leftovers;
 #[cfg(all(test, windows))]
@@ -81,6 +82,15 @@ async fn changes_undo_run(run: String) -> UndoneRun {
     UndoneRun { ok, failed, error }
 }
 
+fn main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    let c = app.config().app.windows.first().cloned().unwrap_or_default();
+    let mut b = tauri::WebviewWindowBuilder::from_config(app, &c)?;
+    if let Some(l) = lang::start() {
+        b = b.initialization_script(format!("window.WI_LANG='{l}'"));
+    }
+    b.build()
+}
+
 /// Shows the window, creating it when it isn't there (guard mode).
 fn show_main(app: &tauri::AppHandle) {
     use tauri::Manager;
@@ -93,11 +103,8 @@ fn show_main(app: &tauri::AppHandle) {
     let app = app.clone();
     // Creating a window inside an event handler can deadlock on Windows.
     std::thread::spawn(move || {
-        if let Some(c) = app.config().app.windows.first() {
-            let made = tauri::WebviewWindowBuilder::from_config(&app, c).and_then(|b| b.build());
-            if let Ok(w) = made {
-                let _ = w.set_focus();
-            }
+        if let Ok(w) = main_window(&app) {
+            let _ = w.set_focus();
         }
     });
 }
@@ -107,7 +114,7 @@ fn tray_sync(app: &tauri::AppHandle) {
     if watch::active() || guard::active() {
         let _ = tray_on(app);
         if let Some(t) = app.tray_by_id("tune") {
-            let _ = t.set_tooltip(Some(if watch::active() { "WhatsInside stráži stabilitu počas ladenia" } else { "WhatsInside stráži podozrivé programy" }));
+            let _ = t.set_tooltip(Some(lang::tr(if watch::active() { "WhatsInside stráži stabilitu počas ladenia" } else { "WhatsInside stráži podozrivé programy" })));
         }
     } else {
         let _ = app.remove_tray_by_id("tune");
@@ -143,7 +150,7 @@ async fn guard_set(app: tauri::AppHandle, settings: guard::Settings) -> Result<(
 
 fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
     use tauri_plugin_notification::NotificationExt;
-    let _ = app.notification().builder().title(title).body(body).show();
+    let _ = app.notification().builder().title(lang::tr(title)).body(lang::tr(body)).show();
 }
 
 fn tray_on(app: &tauri::AppHandle) -> tauri::Result<()> {
@@ -152,8 +159,8 @@ fn tray_on(app: &tauri::AppHandle) -> tauri::Result<()> {
     if app.tray_by_id("tune").is_some() {
         return Ok(());
     }
-    let show = MenuItem::with_id(app, "show", "Otvoriť WhatsInside", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Zavrieť (stráženie sa vypne)", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", lang::tr("Otvoriť WhatsInside"), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", lang::tr("Zavrieť (stráženie sa vypne)"), true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
     let mut b = TrayIconBuilder::with_id("tune")
         .menu(&menu)
@@ -213,7 +220,7 @@ async fn store_get(key: String) -> Option<String> {
 }
 
 #[tauri::command]
-async fn store_set(key: String, value: String) -> Result<(), String> {
+async fn store_set(app: tauri::AppHandle, key: String, value: String) -> Result<(), String> {
     let p = store_path(&key).ok_or("Neplatný kľúč.")?;
     if value.len() > 512 * 1024 {
         return Err("Príliš veľké.".into());
@@ -221,7 +228,13 @@ async fn store_set(key: String, value: String) -> Result<(), String> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    std::fs::write(p, value).map_err(|e| e.to_string())
+    std::fs::write(p, value).map_err(|e| e.to_string())?;
+    if key == "lang" {
+        // The tray is built with its texts, so build it again.
+        let _ = app.remove_tray_by_id("tune");
+        tray_sync(&app);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -831,8 +844,7 @@ fn main() {
                 guard_on(app.handle());
             }
             if !(hidden && g.on) {
-                let c = app.config().app.windows.first().cloned().ok_or("window config")?;
-                tauri::WebviewWindowBuilder::from_config(app.handle(), &c)?.build()?;
+                main_window(app.handle())?;
             }
             Ok(())
         })

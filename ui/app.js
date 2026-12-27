@@ -8,7 +8,7 @@ const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const sk = (n, d = 0) => n.toLocaleString('sk-SK', { maximumFractionDigits: d, minimumFractionDigits: d });
+const sk = (n, d = 0) => n.toLocaleString(LOCALE, { maximumFractionDigits: d, minimumFractionDigits: d });
 
 function bytes(b) {
   if (!b) return '0 B';
@@ -154,6 +154,16 @@ $('#theme').onclick = () => {
 };
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
 applyTheme();
+
+/* ---------------------------------------------------------- language */
+$('#lang').textContent = LANG === 'en' ? 'Slovenčina' : 'English';
+$('#lang').onclick = () => {
+  const l = LANG === 'en' ? 'sk' : 'en';
+  try { localStorage.setItem('lang', l); } catch {}
+  // The tray and notifications come from the backend, tell it too.
+  invoke('store_set', { key: 'lang', value: l }).catch(() => {}).then(() => location.reload());
+};
+invoke('store_get', { key: 'lang' }).then((l) => { if (l !== LANG) return invoke('store_set', { key: 'lang', value: LANG }); }).catch(() => {});
 
 /* ---------------------------------------------------------- small components */
 function seg(el, onChange) {
@@ -919,7 +929,7 @@ function renderList(animate = false) {
     if (!g || !g.since) { box.innerHTML = `<div class="empty">${ICON.clock}Toto je prvý sken tohto disku. Pri ďalšom skene ti ukážem, čo odvtedy narástlo.</div>`; return; }
     const d = g.total_after - g.total_before;
     const max = Math.max(1, ...g.items.map((x) => Math.abs(x.delta)));
-    box.innerHTML = `<div class="cache"><div><div class="t">Od skenu ${new Date(g.since * 1000).toLocaleDateString('sk-SK', { day: 'numeric', month: 'long' })}: ${d >= 0 ? '+' : '−'}${bytes(Math.abs(d))}</div>
+    box.innerHTML = `<div class="cache"><div><div class="t">Od skenu ${new Date(g.since * 1000).toLocaleDateString(LOCALE, { day: 'numeric', month: 'long' })}: ${d >= 0 ? '+' : '−'}${bytes(Math.abs(d))}</div>
       <div class="h">Priečinky, ktoré sa zmenili aspoň o 256 MB. Ukazujem tie najhlbšie, ktoré zmenu vysvetľujú.</div></div></div>` +
       (g.items.length ? g.items.map((x, i) => `<div class="lrow path${land(i)}" data-path="${esc(x.path)}"><span class="ic ${x.delta > 0 ? 'grow' : 'shrink'}">${x.delta > 0 ? '▲' : '▼'}</span>
         <span class="nm">${esc(splitPath(x.path)[0])} <span class="dim">${esc(splitPath(x.path)[1])}</span></span>
@@ -1578,7 +1588,7 @@ function runCard(r, base) {
   const g = r.gpu;
   const hot = g && (g.thermal_share > 0.05 || g.temp_max >= 87);
   return `<div class="card run land">
-    <div class="rh"><div><b>${esc(r.label || r.exe)}</b><span>${esc(r.exe)} · ${new Date(r.id).toLocaleString('sk-SK', { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' })} · ${r.seconds} s</span></div>${b ? `<span class="badge ${b[1]}">${b[0]}</span>` : ''}</div>
+    <div class="rh"><div><b>${esc(r.label || r.exe)}</b><span>${esc(r.exe)} · ${new Date(r.id).toLocaleString(LOCALE, { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' })} · ${r.seconds} s</span></div>${b ? `<span class="badge ${b[1]}">${b[0]}</span>` : ''}</div>
     <div class="nums">
       <div><span class="k">Priemer</span><span class="v num">${sk(r.avg_fps, 0)}<small>FPS</small></span>${base ? d(r.avg_fps, base.avg_fps) : ''}</div>
       <div><span class="k">1 % low</span><span class="v num">${sk(r.low1, 0)}<small>FPS</small></span>${base ? d(r.low1, base.low1) : ''}</div>
@@ -1621,7 +1631,7 @@ function renderGames() {
       ${st.phase === 'error' ? `<p class="why warn">${esc(st.error)}</p>` : ''}`}
     </div>
     ${latest ? `<h3 class="cat">Posledné meranie${prevSame ? ' v porovnaní s predchádzajúcim' : ''}</h3>${runCard(latest, prevSame)}` : ''}
-    ${gm.runs.length > 1 ? `<details class="card runs"><summary>Všetky merania (${gm.runs.length})</summary><div class="rlist">${[...gm.runs].reverse().map((r) => `<div class="rrow"><b>${esc(r.label || r.exe)}</b><span>${esc(r.exe)}</span><span class="num">${sk(r.avg_fps, 0)} / ${sk(r.low1, 0)} FPS</span><span>${BOUND[r.bound]?.[0] || ''}</span><span>${new Date(r.id).toLocaleDateString('sk-SK')}</span><button class="btn icon small" data-del="${r.id}" title="Zmazať">${ICON.x}</button></div>`).join('')}</div></details>` : ''}
+    ${gm.runs.length > 1 ? `<details class="card runs"><summary>Všetky merania (${gm.runs.length})</summary><div class="rlist">${[...gm.runs].reverse().map((r) => `<div class="rrow"><b>${esc(r.label || r.exe)}</b><span>${esc(r.exe)}</span><span class="num">${sk(r.avg_fps, 0)} / ${sk(r.low1, 0)} FPS</span><span>${BOUND[r.bound]?.[0] || ''}</span><span>${new Date(r.id).toLocaleDateString(LOCALE)}</span><button class="btn icon small" data-del="${r.id}" title="Zmazať">${ICON.x}</button></div>`).join('')}</div></details>` : ''}
 
     <h2>Grafika naživo</h2>
     <div class="card gpulive" id="gpuLive">${gpuLive()}</div>
@@ -2225,7 +2235,7 @@ views.setup = { enter() { if (nw.result || nw.busy) return; loadSetup(); } };
 
 /* ========================================================== STABILITY */
 const sb = { report: null, disks: null, deep: null, deepBusy: false };
-const fmtDate = (unix) => new Date(unix * 1000).toLocaleString('sk-SK', { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' });
+const fmtDate = (unix) => new Date(unix * 1000).toLocaleString(LOCALE, { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 async function loadStability() {
   if (!startupItems) invoke('autostart_list').then((x) => { startupItems = x; }).catch(() => {});
@@ -2301,7 +2311,7 @@ function bootChart(boots) {
   return `<div class="bootsum"><div><span class="k">Posledný štart</span><span class="v num">${sk(latest.boot / 1000, 0)}<small>s</small></span></div>
       <div><span class="k">Priemer</span><span class="v num">${sk(avg / 1000, 0)}<small>s</small></span></div>
       <div><span class="k">Po prihlásení</span><span class="v num">${sk(latest.post / 1000, 0)}<small>s</small></span></div></div>
-    <div class="bars">${b.map((x) => `<div class="bcol" data-tip="${esc(new Date(x.at).toLocaleString('sk-SK'))}: ${sk(x.boot / 1000, 1)} s (systém ${sk(x.main / 1000, 1)} s, po prihlásení ${sk(x.post / 1000, 1)} s)"><i class="m" style="height:${(x.main / max) * 100}%"></i><i class="p" style="height:${(x.post / max) * 100}%"></i></div>`).join('')}</div>
+    <div class="bars">${b.map((x) => `<div class="bcol" data-tip="${esc(new Date(x.at).toLocaleString(LOCALE))}: ${sk(x.boot / 1000, 1)} s (systém ${sk(x.main / 1000, 1)} s, po prihlásení ${sk(x.post / 1000, 1)} s)"><i class="m" style="height:${(x.main / max) * 100}%"></i><i class="p" style="height:${(x.post / max) * 100}%"></i></div>`).join('')}</div>
     <div class="blegend"><span class="m">Štart systému</span><span class="p">Po prihlásení (appky zo spúšťania)</span></div>
     ${trend > 1.3 ? `<p class="why warn">Štart sa za posledné týždne predĺžil o ${sk((trend - 1) * 100, 0)} %. Časť „po prihlásení“ rastie, keď pribúdajú appky v spúšťaní.</p>` : ''}
     ${latest.post > 30000 ? '<p class="why">Po prihlásení to trvá dlho. To sú appky, ktoré sa spúšťajú s Windowsom.</p><button class="btn small" id="toStartup">Pozrieť, čo sa spúšťa</button>' : ''}`;
@@ -2409,7 +2419,7 @@ async function restoreCard() {
     <div style="min-width:0"><div class="t">Bod obnovenia pred zmenami${r?.protection === false ? '<span class="badge lv-amber">Ochrana systému je vypnutá</span>' : ''}</div>
     <div class="a">Pred prvými zmenami dňa vytvorím bod obnovenia systému. Ak by sa niečo pokazilo tak, že sa ani nespustím, vrátiš PC cez Obnovenie systému. Stojí to jedno okno UAC denne.
       ${r?.last ? `<br>Posledný bod obnovenia: ${fmtDate(r.last)}.` : ''}${r?.error ? `<br><span class="bad">Posledný pokus: ${esc(r.error)}</span>` : ''}</div>
-    ${points.length ? `<div class="a">Body obnovenia v systéme: ${points.slice(-3).reverse().map((p) => `${esc(p.desc)} (${new Date(p.at).toLocaleDateString('sk-SK')})`).join(', ')}</div>` : ''}
+    ${points.length ? `<div class="a">Body obnovenia v systéme: ${points.slice(-3).reverse().map((p) => `${esc(p.desc)} (${new Date(p.at).toLocaleDateString(LOCALE)})`).join(', ')}</div>` : ''}
     <div class="ract">${r?.protection === false ? `<button class="btn small" id="rpEnable">${SHIELD}Zapnúť ochranu systému</button>` : `<button class="btn small" id="rpNow">${SHIELD}Vytvoriť teraz</button>`}</div></div>
     <div class="sw"><label class="switch"><input type="checkbox" id="rpToggle" ${on ? 'checked' : ''}><i></i></label></div></div>`;
   $('#rpToggle').onchange = (e) => { localStorageSet('restorePoint', e.target.checked ? 'on' : 'off'); restoreCard(); };
@@ -2735,7 +2745,7 @@ const METRICS = [
   ['auto', 'Spúšťa sa s Windowsom', 'power', (v) => sk(v), '', 1, 0],
   ['boot', 'Štart PC', 'rocket', (v) => sk(v / 1000, 0), 's', 2000, 0],
 ];
-const snapLabel = (s) => new Date(s.at * 1000).toLocaleString('sk-SK', { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' });
+const snapLabel = (s) => new Date(s.at * 1000).toLocaleString(LOCALE, { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 async function measureInit() {
   if (ms.loaded) return;
@@ -2837,7 +2847,7 @@ function dayLabel(d) {
   const diff = Math.round((today - x) / 864e5);
   if (diff === 0) return 'Dnes';
   if (diff === 1) return 'Včera';
-  return x.toLocaleDateString('sk-SK', { weekday: 'long', day: 'numeric', month: 'long', year: x.getFullYear() === today.getFullYear() ? undefined : 'numeric' });
+  return x.toLocaleDateString(LOCALE, { weekday: 'long', day: 'numeric', month: 'long', year: x.getFullYear() === today.getFullYear() ? undefined : 'numeric' });
 }
 async function loadHistory() {
   if (!tweakStates) tweakStates = await invoke('tweaks_list').catch(() => null);
@@ -2873,7 +2883,7 @@ function renderHistory() {
         const hic = !c.toggle ? (c.id.startsWith('winget:') ? (c.enabled ? 'app' : 'trash') : c.id.startsWith('appx:') ? 'trash' : c.id === 'restore' ? 'shield' : c.id.startsWith('clean') || c.id === 'bin' ? 'broom' : /^(trash|program|left)/.test(c.id) ? 'trash' : c.id.startsWith('move') ? 'dir' : c.id.startsWith('care') ? 'gear' : 'x') : c.toggle.t === 'tweak' ? (tw?.icon || 'sparkle') : { approved: 'rocket', task: 'clock', service: 'gear' }[c.toggle.t] || 'rocket';
         out += `<div class="arow hrow ${c.undone ? 'isoff' : ''}"><span class="ricon s-${c.undone ? 'off' : dot}">${ICON[hic] || ICON.sparkle}</span>
           <div style="min-width:0"><div class="t">${esc(c.name)}${c.undone ? '<span class="badge off">Vrátené</span>' : ''}</div><div class="a">${esc(txt)}</div></div>
-          <span class="time num">${new Date(c.at * 1000).toLocaleTimeString('sk-SK', { hour: '2-digit', minute: '2-digit' })}</span>
+          <span class="time num">${new Date(c.at * 1000).toLocaleTimeString(LOCALE, { hour: '2-digit', minute: '2-digit' })}</span>
           ${canUndo ? `<button class="btn small" data-undo="${c.i}">Vrátiť</button>` : '<span></span>'}</div>`;
       }
       return out + '</div>';
@@ -3303,7 +3313,7 @@ function drawCard(canvas = $('#pcCanvas'), scale = 2) {
   // header: tag, name, HP
   const ram = specs ? Math.round(specs.ram_total / 2 ** 30) : 0;
   ctx.font = F(700, 15);
-  const tag = 'ZÁKLADNÝ PC';
+  const tag = tr('ZÁKLADNÝ PC');
   const tw = ctx.measureText(tag).width + 22;
   roundRect(ctx, 52, 44, tw, 26, 13);
   ctx.fillStyle = hexA(A, 0.18); ctx.fill();
@@ -3320,7 +3330,7 @@ function drawCard(canvas = $('#pcCanvas'), scale = 2) {
     rightX -= nw + 60;
   }
   ctx.fillStyle = C.text;
-  const name = fitFont(ctx, card.title || 'Môj PC', rightX - 52 - 14, 50, 26, 800);
+  const name = fitFont(ctx, card.title || tr('Môj PC'), rightX - 52 - 14, 50, 26, 800);
   ctx.fillText(name, 52, 108);
 
   // art window
@@ -3382,7 +3392,7 @@ function drawCard(canvas = $('#pcCanvas'), scale = 2) {
 
   // info strip
   const os = rows.find((r) => r.key === 'os')?.value;
-  const info = card.subtitle || os || 'Počítač';
+  const info = card.subtitle || os || tr('Počítač');
   ctx.textAlign = 'center'; ctx.fillStyle = C.muted; ctx.font = 'italic 500 17px "Inter Variable", "Segoe UI", sans-serif';
   ctx.fillText(fitText(ctx, info, aw - 40), W / 2, ay + ah + 38);
   ctx.textAlign = 'left';
@@ -3404,15 +3414,15 @@ function drawCard(canvas = $('#pcCanvas'), scale = 2) {
     ctx.stroke(new Path2D(CARD_ICONS[r.icon] || CARD_ICONS.star)); ctx.restore();
     const tx = ix + rad + 18, maxW = W - 52 - tx;
     if (rh >= 58) {
-      ctx.fillStyle = C.muted; ctx.font = F(700, 14); ctx.fillText(fitText(ctx, r.label.toUpperCase(), maxW), tx, mid - 8);
-      ctx.fillStyle = C.text; ctx.fillText(fitFont(ctx, r.value, maxW, 27, 15, 700), tx, mid + 21);
+      ctx.fillStyle = C.muted; ctx.font = F(700, 14); ctx.fillText(fitText(ctx, tr(r.label).toUpperCase(), maxW), tx, mid - 8);
+      ctx.fillStyle = C.text; ctx.fillText(fitFont(ctx, tr(r.value), maxW, 27, 15, 700), tx, mid + 21);
     } else {
       const lw = 110;
-      ctx.fillStyle = C.text; ctx.fillText(fitFont(ctx, r.value, maxW - lw - 12, Math.min(22, rh * 0.52), 13, 700), tx, mid + 6);
-      ctx.textAlign = 'right'; ctx.fillStyle = C.muted; ctx.font = F(700, 12); ctx.fillText(fitText(ctx, r.label.toUpperCase(), lw), W - 52, mid + 4); ctx.textAlign = 'left';
+      ctx.fillStyle = C.text; ctx.fillText(fitFont(ctx, tr(r.value), maxW - lw - 12, Math.min(22, rh * 0.52), 13, 700), tx, mid + 6);
+      ctx.textAlign = 'right'; ctx.fillStyle = C.muted; ctx.font = F(700, 12); ctx.fillText(fitText(ctx, tr(r.label).toUpperCase(), lw), W - 52, mid + 4); ctx.textAlign = 'left';
     }
   });
-  if (!n) { ctx.fillStyle = C.muted; ctx.font = F(500, 22); ctx.fillText('Zapni aspoň jeden riadok', 52, top + 50); }
+  if (!n) { ctx.fillStyle = C.muted; ctx.font = F(500, 22); ctx.fillText(tr('Zapni aspoň jeden riadok'), 52, top + 50); }
 
   // footer
   const fy = H - 52;
@@ -3451,7 +3461,7 @@ function initHolo() {
 
 function cardText() {
   const rows = card.rows.filter((r) => r.on && r.value.trim());
-  return `**${card.title || 'Môj PC'}**${card.subtitle ? ` · ${card.subtitle}` : ''}\n` + rows.map((r) => `> **${r.label}:** ${r.value}`).join('\n');
+  return `**${card.title || tr('Môj PC')}**${card.subtitle ? ` · ${card.subtitle}` : ''}\n` + rows.map((r) => `> **${tr(r.label)}:** ${tr(r.value)}`).join('\n');
 }
 
 $('#cardCopy').onclick = async () => {

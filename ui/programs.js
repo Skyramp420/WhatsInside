@@ -13,7 +13,7 @@ const PGF = [
   ['broken', 'Pokazené záznamy', (p) => p.broken],
   ['parts', 'Súčasti a ovládače', (p) => ['runtime', 'driver'].includes(p.role)],
 ];
-const PGS = { size: (a, b) => b.size - a.size, used: (a, b) => (a.last_used || 0) - (b.last_used || 0) || b.size - a.size, name: (a, b) => a.name.localeCompare(b.name, 'sk') };
+const PGS = { size: (a, b) => b.size - a.size, used: (a, b) => (a.last_used || 0) - (b.last_used || 0) || b.size - a.size, name: (a, b) => a.name.localeCompare(b.name, LOCALE) };
 
 async function loadPrograms(force = false) {
   if (pg.busy) return;

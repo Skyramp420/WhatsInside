@@ -450,8 +450,8 @@ pub const CACHE_RULES: &[CacheRule] = &[
     CacheRule {
         matches: &["=cacheclip"],
         label: "DaVinci Resolve – render cache",
-        hint: "Resolve si ju vytvorí znova. Najprv ho zavri.",
-        how: "contents",
+        hint: "Resolve si ju vytvorí znova, pri rozrobených projektoch to chvíľu trvá. Najprv ho zavri.",
+        how: "careful",
         apps: &["resolve.exe"],
         skip_fresh: false,
     },
@@ -651,6 +651,12 @@ fn match_cache(lower_path: &str, lower_name: &str) -> Option<&'static CacheRule>
     })
 }
 
+/// Resolve can keep optimized media inside CacheClip. That takes hours to
+/// make again, so it counts as a cache of its own, not as render cache.
+fn separate(rule: &CacheRule, child_lower: &str) -> bool {
+    rule.matches == ["=cacheclip"] && matches!(child_lower, "optimizedmedia" | "proxymedia")
+}
+
 /// The cache rule a folder falls under, if any. Used to check every path
 /// before anything inside it gets deleted.
 pub fn clean_rule(path: &str) -> Option<&'static CacheRule> {
@@ -735,7 +741,7 @@ pub fn clean_contents(path: &str) -> Result<u64, String> {
     let rd = std::fs::read_dir(p).map_err(|e| e.to_string())?;
     for e in rd.flatten() {
         let ep = e.path();
-        if rule.skip_fresh && is_fresh(&ep, now, 0) {
+        if (rule.skip_fresh && is_fresh(&ep, now, 0)) || separate(rule, &e.file_name().to_string_lossy().to_lowercase()) {
             continue;
         }
         let _ = match e.file_type() {
@@ -1122,7 +1128,16 @@ impl Build<'_> {
         let lower = path.to_lowercase();
         let mut in_cache = inside_cache;
         if parent != NONE {
-            if !inside_cache {
+            let own = inside_cache
+                && t.caches.last_mut().is_some_and(|c| {
+                    let own = c.id == parent && match_cache("", "cacheclip").is_some_and(|r| r.label == c.label && separate(r, &d.name.to_lowercase()));
+                    if own {
+                        c.size = c.size.saturating_sub(d.size);
+                        c.files = c.files.saturating_sub(d.files);
+                    }
+                    own
+                });
+            if !inside_cache || own {
                 if let Some(rule) = match_cache(&lower, &d.name.to_lowercase()) {
                     if d.size > 0 {
                         t.caches.push(CacheHit {
@@ -1539,7 +1554,8 @@ pub struct Spot {
 pub fn expand(pattern: &str) -> Vec<String> {
     match pattern.split_once(r"\*\") {
         None => vec![pattern.to_string()],
-        Some((base, rest)) => std::fs::read_dir(base)
+        // "D:" alone would mean the current folder on D:.
+        Some((base, rest)) => std::fs::read_dir(format!(r"{base}{}", std::path::MAIN_SEPARATOR))
             .into_iter()
             .flatten()
             .flatten()
@@ -1565,14 +1581,18 @@ pub fn quick_check(
                 Arc::new(AtomicBool::new(false)),
             );
             let d = scan_dir(Path::new(p), String::new(), &ctx);
+            let own = |d: &ScanDir| {
+                let other = d.dirs.iter().filter(|x| separate(rule, &x.name.to_lowercase())).fold((0, 0), |a, x| (a.0 + x.size, a.1 + x.files));
+                (d.size - other.0, d.files - other.1)
+            };
             QuickHit {
                 label: rule.label,
                 hint: rule.hint,
                 how: rule.how,
                 path: p.clone(),
-                paths: vec![Spot { path: p.clone(), size: d.size }],
-                size: d.size,
-                files: d.files,
+                paths: vec![Spot { path: p.clone(), size: own(&d).0 }],
+                size: own(&d).0,
+                files: own(&d).1,
             }
         })
         .filter(|h| h.size > 0)
@@ -1710,6 +1730,24 @@ pub fn quick_check_paths() -> Vec<(String, &'static CacheRule)> {
     each(env("LOCALAPPDATA"), &[r"EpicGamesLauncher\Saved\webcache_4430", r"EpicGamesLauncher\Saved\webcache", r"Steam\htmlcache"], "Spúšťače hier – cache");
     each(env("LOCALAPPDATA"), &["npm-cache", r"pip\Cache", r"Yarn\Cache"], "Vývojárske nástroje – cache (npm, pip, Gradle…)");
     each(env("USERPROFILE"), &[r".gradle\caches", r".cargo\registry\cache", r".nuget\packages"], "Vývojárske nástroje – cache (npm, pip, Gradle…)");
+    // DaVinci Resolve keeps its media next to the first media storage: in
+    // Videos, or on a drive the user picked (its root or one folder deep).
+    let resolve = [
+        ("CacheClip", "DaVinci Resolve – render cache"),
+        ("OptimizedMedia", "DaVinci Resolve – optimalizované médiá"),
+        (r"CacheClip\OptimizedMedia", "DaVinci Resolve – optimalizované médiá"),
+        ("ProxyMedia", "DaVinci Resolve – proxy"),
+    ];
+    let mut bases: Vec<String> = env("USERPROFILE").map(|u| format!(r"{u}\Videos")).into_iter().collect();
+    bases.extend(drives().into_iter().filter(|d| !d.removable).map(|d| d.root.trim_end_matches('\\').to_string()));
+    for b in bases {
+        for (dir, label) in resolve {
+            each(Some(b.clone()), &[dir, &format!(r"*\{dir}")], label);
+        }
+    }
+    // The same folder can match twice (Videos\*\OptimizedMedia).
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|(p, _)| seen.insert(p.to_lowercase()));
     out
 }
 
@@ -1809,6 +1847,8 @@ mod tests {
             vec![0u8; 3 << 20],
         )
         .unwrap();
+        fs::create_dir_all(base.join("Projekt/CacheClip/OptimizedMedia")).unwrap();
+        fs::write(base.join("Projekt/CacheClip/OptimizedMedia/b.dvcc"), vec![0u8; 1 << 20]).unwrap();
         fs::write(base.join("Videá/film.mp4"), vec![0u8; 5 << 20]).unwrap();
         fs::write(base.join("Videá/note.txt"), b"hi").unwrap();
         fs::write(
@@ -1825,12 +1865,14 @@ mod tests {
         let s = Scanner::default();
         s.start(base.to_string_lossy().into_owned());
         wait(&s);
-        assert_eq!(s.status().files, 5);
+        assert_eq!(s.status().files, 6);
 
         s.with_tree(|t| {
             assert!(t.top_files[0].path.ends_with("film.mp4"));
-            assert_eq!(t.caches.len(), 1);
-            assert_eq!(t.caches[0].label, "DaVinci Resolve – render cache");
+            // Optimized media inside CacheClip are listed on their own.
+            assert_eq!(t.caches.len(), 2);
+            assert_eq!((t.caches[0].label, t.caches[0].size), ("DaVinci Resolve – render cache", 3 << 20));
+            assert_eq!((t.caches[1].label, t.caches[1].size), ("DaVinci Resolve – optimalizované médiá", 1 << 20));
 
             let o = t.owners();
             assert_eq!(o.games.len(), 1);
@@ -2040,6 +2082,22 @@ mod tests {
         assert!(match_cache(r"c:\users\a\videos", "videos").is_none());
         // Every quick-check label must exist as a rule (expect() would panic otherwise).
         assert!(!quick_check_paths().is_empty());
+    }
+
+    #[test]
+    fn render_cache_leaves_optimized_media_alone() {
+        let base = std::env::temp_dir().join(format!("wi-rc-{}", std::process::id()));
+        let clip = base.join("CacheClip");
+        fs::create_dir_all(clip.join("OptimizedMedia")).unwrap();
+        fs::create_dir_all(clip.join("a1b2")).unwrap();
+        fs::write(clip.join("OptimizedMedia/keep.dvcc"), vec![0u8; 700]).unwrap();
+        fs::write(clip.join("a1b2/x.dvcc"), vec![0u8; 300]).unwrap();
+        let p = clip.to_string_lossy().into_owned();
+        let (hits, _) = quick_check(&[(p.clone(), clean_rule(&p).unwrap())], None);
+        assert_eq!((hits[0].size, hits[0].files, hits[0].paths[0].size), (300, 1, 300));
+        assert_eq!(clean_contents(&p), Ok(300));
+        assert!(clip.join("OptimizedMedia/keep.dvcc").exists() && !clip.join("a1b2").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -47,7 +47,7 @@ jobs:
 
       - name: Test
         working-directory: src-tauri
-        run: cargo test --release
+        run: cargo test --release -- --show-output
 
       - name: Build app + installer
         run: npx -y @tauri-apps/cli@2 build

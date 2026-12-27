@@ -122,9 +122,10 @@ fn signatures_and_connections() {
     let me = std::env::current_exe().unwrap();
     let l = risk::check(&[], None);
     assert!(l.iter().all(|c| !c.path.eq_ignore_ascii_case(&me.to_string_lossy())));
-    for p in [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", r"C:\Program Files\Git\git-bash.exe"] {
+    for p in [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", r"C:\Program Files\PowerShell\7\pwsh.exe"] {
         if Path::new(p).exists() {
             let s = risk::signature_for_test(p);
+            println!("{p}: {s:?}");
             assert!(matches!(&s, risk::Signature::Valid { by } if !by.is_empty()), "{p}: {s:?}");
         }
     }
@@ -134,7 +135,33 @@ fn signatures_and_connections() {
 #[test]
 fn reading_the_system_works() {
     assert!(procs::paths().len() > 1);
-    let _ = (autostart::list(&Default::default()), care::batteries(), care::cpu_temp(), care::extensions(), leftovers::old());
+    fn timed<R>(what: &str, f: impl FnOnce() -> R) -> R {
+        let t = std::time::Instant::now();
+        let r = f();
+        println!("{what}: {} ms", t.elapsed().as_millis());
+        r
+    }
+    let auto = timed("startup", || autostart::list(&Default::default()));
+    println!("  {} entries", auto.len());
+    let progs = timed("programs", programs::list);
+    println!("  {} programs, {} with a folder, {} silent, {} used", progs.len(), progs.iter().filter(|p| p.dir.is_some()).count(), progs.iter().filter(|p| p.quiet).count(), progs.iter().filter(|p| p.last_used.is_some()).count());
+    for p in &progs {
+        println!("  {:?} {} | {} | {:?} | {}", p.kind, p.name, p.role, p.dir, p.size >> 20);
+    }
+    for i in timed("old leftovers", leftovers::old) {
+        println!("  {} {} {} {}", i.sure, i.kind, i.path, i.value);
+    }
+    let checked = timed("risk", || risk::check(&auto, None));
+    for c in &checked {
+        println!("  {} {} {:?} {:?} {} conns", c.level, c.path, c.signature, c.reasons.iter().map(|r| r.points).collect::<Vec<_>>(), c.conns.len());
+    }
+    // Nothing on a clean machine may be called dangerous.
+    assert!(checked.iter().all(|c| c.level != "high"), "{checked:#?}");
+    println!("security: {:?}", timed("security", care::security));
+    timed("battery", care::batteries);
+    timed("extensions", care::extensions);
+    timed("temperature", care::cpu_temp);
+    println!("updates: {:?}", timed("winget", crate::setup::updates));
     // Every folder of a quick-check entry is one we may clean.
     for (p, r) in storage::quick_check_paths() {
         assert!(r.how == "windows" || storage::clean_rule(&p).is_some(), "{p}");

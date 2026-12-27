@@ -68,16 +68,55 @@
   const mockBench = { phase: 'idle' };
   let mockRestore = 0, mockMethod = 'walk';
   function mockApplyOne(a) {
+          if (a.op === 'program') { const i = mockPrograms.findIndex((x) => x.id === a.id); if (a.name.startsWith('Ubisoft')) return { ok: false, error: 'Tiché odinštalovanie sa nepodarilo (kód 2). Skús ho odinštalovať bez tichého režimu.', elevated: true }; if (i >= 0) mockPrograms.splice(i, 1); mockChanges.push({ at: now(), id: 'program:' + a.id, name: a.name, toggle: null, enabled: false, undone: false, detail: 'Odinštalované' }); return { ok: true, error: null, elevated: true }; }
+          if (a.op === 'leftover') { if (a.item.size > 600 * MB && !a.item.permanent) return { ok: false, error: '[natrvalo] Nezmestí sa do Koša, Windows by to zmazal natrvalo.' }; mockChanges.push({ at: now(), id: 'left:' + a.item.path, name: a.item.title, toggle: null, enabled: false, undone: false, detail: a.item.size ? 'Zvyšok odstránený' : 'Kľúč registra zmazaný, záloha je uložená' }); return { ok: true, error: null, freed: a.item.size, note: a.item.size ? null : 'Záloha je uložená' }; }
+          if (a.op === 'clean') { if (/spotify/i.test(a.label)) return { ok: false, error: 'Najprv zavri Spotify, práve túto cache používa.' }; mockChanges.push({ at: now(), id: 'clean:' + a.path, name: a.label, toggle: null, enabled: false, undone: false, detail: 'Uvoľnené 2,1 GB', run: mockRun }); return { ok: true, error: null, freed: 2.1 * GB }; }
+          if (a.op === 'repair') return { ok: true, error: null, note: 'Všetky súbory Windowsu sú v poriadku.' };
+          if (['trim', 'empty_bin', 'remove_windows_old', 'upgrade'].includes(a.op)) return { ok: true, error: null, freed: a.op === 'remove_windows_old' ? 22 * GB : null };
           if (a.op === 'restart_explorer' || a.op === 'launch' || a.op === 'enable_protection') return { ok: true, error: null, elevated: false };
           if (a.op === 'restore_point') { mockRestore = Date.now() / 1000; mockChanges.push({ at: Date.now() / 1000, id: 'restore', name: 'Bod obnovenia systému', toggle: null, enabled: true, undone: false, detail: 'Vytvorený pred zmenami' }); return { ok: true, error: null, elevated: true }; }
           if (a.op === 'uninstall') { const i = mockApps.findIndex((x) => x.full === a.full); if (i >= 0) mockApps.splice(i, 1); mockChanges.push({ at: Date.now() / 1000, id: 'appx:' + a.full.split('_')[0], name: a.name, toggle: null, enabled: false, undone: false }); return { ok: true, error: null, elevated: false }; }
           if (a.op === 'kill') { mockChanges.push({ at: Date.now() / 1000, id: 'kill:' + a.pid, name: a.exe, toggle: null, enabled: false, undone: false }); return { ok: true, error: null, elevated: false }; }
           if (a.toggle.t === 'tweak') { const t = mockTweaks.find((x) => x.key === a.toggle.key); if (t) t.on = a.enable; }
           const it = mockAuto.find((x) => x.id === a.id); if (it) it.enabled = a.enable;
-          mockChanges.push({ at: Date.now() / 1000, id: a.id, name: a.name, toggle: a.toggle, enabled: a.enable, undone: false });
+          mockChanges.push({ at: Date.now() / 1000, id: a.id, name: a.name, toggle: a.toggle, enabled: a.enable, undone: false, run: mockRun });
           return { ok: true, error: null, elevated: a.toggle.t === 'service' };
         }
+  let mockGuard = { on: false, with_windows: false }, mockDup = null, dupAt = 0;
+  const now = () => Date.now() / 1000;
+  const PR = (id, name, publisher, version, size, days, o = {}) => ({ id, name, publisher, version, size, dir: `C:\\Program Files\\${name}`, icon: null, installed: '20250110', kind: 'nsis', quiet: true, last_used: days == null ? null : now() - days * 86400, runs: 3, role: 'app', broken: false, ...o });
+  const mockPrograms = [
+    PR('HKLM64|Steam App 1091500', 'Cyberpunk 2077', 'CD PROJEKT RED', '', 92 * GB, 210, { role: 'game', kind: 'steam', quiet: false }),
+    PR('HKLM64|Steam App 730', 'Counter-Strike 2', 'Valve', '', 38 * GB, 2, { role: 'game', kind: 'steam', quiet: false }),
+    PR('HKLM64|DaVinci', 'DaVinci Resolve', 'Blackmagic Design', '20.2', 6.1 * GB, 0, { kind: 'msi' }),
+    PR('HKLM64|AE', 'Adobe After Effects 2026', 'Adobe Inc.', '26.0', 5.4 * GB, 1, { kind: 'other', quiet: false }),
+    PR('HKCU|OldEd', 'Movavi Video Editor 2023', 'Movavi', '23.1', 1.3 * GB, 640),
+    PR('HKLM32|Uplay', 'Ubisoft Connect', 'Ubisoft', '162.0', 0.4 * GB, 400),
+    PR('HKCU|Disc', 'Discord', 'Discord Inc.', '1.0.9200', 0.5 * GB, 0),
+    PR('HKLM64|VLC', 'VLC media player', 'VideoLAN', '3.0.21', 180 * MB, 95),
+    PR('HKLM32|Gone', 'Razer Cortex', 'Razer Inc.', '10.8', 0, null, { broken: true }),
+    PR('HKLM64|VC', 'Microsoft Visual C++ 2015-2022 Redistributable (x64)', 'Microsoft Corporation', '14.44', 25 * MB, null, { role: 'runtime', kind: 'other' }),
+    PR('HKLM64|NV', 'NVIDIA Ovládač grafiky 591.44', 'NVIDIA Corporation', '591.44', 1.1 * GB, null, { role: 'driver', kind: 'other', quiet: false }),
+  ];
+  const LF = (kind, path, title, why, size, sure, program = '', value = '') => ({ kind, path, value, title, why, size, sure, program, permanent: false });
+  const mockLeft = (n) => [
+    LF('folder', `C:\\Program Files\\${n}`, n, 'Priečinok programu.', 120 * MB, 'sure', n),
+    LF('folder', `C:\\Users\\Alex\\AppData\\Roaming\\${n}`, n, 'Nastavenia a dáta appky.', 640 * MB, 'sure', n),
+    LF('folder', `C:\\Users\\Alex\\Documents\\My Games`, 'My Games', 'Môžu tu byť uložené pozície a nastavenia hry.', 80 * MB, 'maybe', n),
+    LF('reg', `HKCU\\SOFTWARE\\${n}`, n, 'Nastavenia programu v registri.', 0, 'sure', n),
+    LF('task', `\\${n} Update`, `${n} Update`, 'Spúšťa updater.exe, čo už neexistuje.', 0, 'sure', n),
+    LF('shortcut', `C:\\Users\\Alex\\Desktop\\${n}.lnk`, `Odkaz ${n}`, 'Ukazuje na program, čo už neexistuje.', 0, 'sure', n),
+    LF('value', 'HKLM\\SYSTEM\\…\\FirewallRules', `Pravidlo firewallu: ${n}`, 'Povoľuje sieť pre program, čo už neexistuje.', 0, 'sure', n, '{A1B2}'),
+  ];
+  const mockRisk = [
+    { path: 'C:\\Users\\Alex\\AppData\\Local\\Temp\\svchost.exe', exe: 'svchost.exe', pids: [99], signature: { s: 'none' }, reasons: [{ points: 80, text: 'Má názov súčasti Windowsu, ale beží z iného priečinka.' }, { points: 15, text: 'Nemá digitálny podpis, nevidno, kto ho vydal.' }, { points: 30, text: 'Beží z dočasného priečinka.' }], level: 'high', conns: [{ pid: 99, ip: '203.0.113.7', port: 4444 }], app: null },
+    { path: 'C:\\Users\\Alex\\AppData\\Local\\Temp\\is-9F2\\setup.exe', exe: 'setup.exe', pids: [98], signature: { s: 'none' }, reasons: [{ points: 15, text: 'Nemá digitálny podpis, nevidno, kto ho vydal.' }, { points: 30, text: 'Beží z dočasného priečinka.' }], level: 'mid', conns: [], app: null },
+    { path: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', exe: 'chrome.exe', pids: [1, 2, 3], signature: { s: 'valid', by: 'Google LLC' }, reasons: [], level: '', conns: [{ pid: 1, ip: '142.250.1.1', port: 443 }], app: null },
+    { path: 'C:\\LookAtThis.exe', exe: 'LookAtThis.exe', pids: [15], signature: { s: 'none' }, reasons: [{ points: 15, text: 'Nemá digitálny podpis, nevidno, kto ho vydal.' }], level: '', conns: [], app: 'LookAtThis' },
+  ];
+  const mockUpd = [['Mozilla Firefox (x64 sk)', 'Mozilla.Firefox', '140.0', '145.0.1'], ['OBS Studio', 'OBSProject.OBSStudio', '31.0.1', '32.0.2'], ['7-Zip', '7zip.7zip', '24.08', '25.01']].map(([name, id, current, available]) => ({ name, id, current, available }));
   const mockSetupDone = new Set();
+  let mockRun = null;
   let mockProgress = { done: 0, total: 0, current: null };
   const mockCaches = [
           { label: 'DaVinci Resolve – render cache', hint: 'Resolve si ju vytvorí znova. Zmaž ju v Resolve (Playback → Delete Render Cache) alebo keď Resolve nebeží.', path: 'C:\\Users\\Alex\\Videos\\ShapeFX\\CacheClip', size: 41 * GB, files: 3200, id: 1, how: 'contents' },
@@ -85,7 +124,7 @@
           { label: 'Dočasné súbory', hint: 'Bezpečné zmazať. Súbory, ktoré sa práve používajú, Windows zmazať nedovolí, a to je v poriadku.', path: 'C:\\Users\\Alex\\AppData\\Local\\Temp', size: 6.3 * GB, files: 12000, id: 3, how: 'contents' },
           { label: 'Shader cache grafiky', hint: 'Hry si ju vytvoria znova. Prvé spustenie hry potom môže chvíľu sekať.', path: 'C:\\Users\\Alex\\AppData\\Local\\NVIDIA\\DXCache', size: 2.1 * GB, files: 400, id: 4, how: 'contents' },
           { label: 'Kôš', hint: 'Súbory, ktoré si už zmazal. Vysypaj Kôš.', path: 'C:\\$Recycle.Bin', size: 4.2 * GB, files: 50, id: 5, how: 'bin' },
-          { label: 'Stará verzia Windowsu', hint: 'Maž cez Nastavenia → Systém → Úložisko → Dočasné súbory.', path: 'C:\\Windows.old', size: 22 * GB, files: 90000, id: 6, how: 'settings' },
+          { label: 'Stará verzia Windowsu', hint: 'Maž cez Nastavenia → Systém → Úložisko → Dočasné súbory.', path: 'C:\\Windows.old', size: 22 * GB, files: 90000, id: 6, how: 'windows' },
         ];
   const mockApps = [
     { name: 'Clipchamp.Clipchamp', full: 'Clipchamp.Clipchamp_3.1_neutral__yxz', title: 'Clipchamp', about: 'Jednoduchý strihač videa od Microsoftu.', junk: true },
@@ -115,6 +154,9 @@
     T('no_auto_restart', 'Nereštartovať sám, keď som prihlásený', 'Žiadna stratená práca ani prerušený render cez noc.', 'big', 'w_update', true, '', false, 'restart'),
     T('fast_startup_off', 'Vypnúť Rýchle spustenie', 'Vypnutie PC potom znamená naozajstné vypnutie.', 'small', 'w_update', true, '', false, 'power'),
     T('clipboard_history', 'História schránky (Win + V)', 'Win + V ukáže posledné veci, ktoré si skopíroval.', 'big', 'w_features', false, '', false, 'clipboard'),
+    T('hibernate_off', 'Vypnúť hibernáciu', 'Uvoľní súbor hiberfil.sys, ktorý má niekoľko GB až desiatky GB. Bežné uspanie funguje ďalej.', 'big', 'w_features', true, '', false, 'power'),
+    T('recall_off', 'Vypnúť Recall', 'Na ostatných PC táto úprava nič nemení.', 'small', 'w_privacy', false, 'logoff', false, 'eye'),
+    T('explorer_ads', 'Bez reklám v Prieskumníkovi', 'Prieskumník prestane ukazovať ponuky OneDrive.', 'small', 'w_clean', false, 'explorer', false, 'ad'),
     T('storage_sense', 'Senzor úložiska', 'Windows sám maže dočasné súbory a starý Kôš.', 'small', 'w_features', false, '', true, 'broom'),
 
     T('startup_delay', 'Spúšťať appky po prihlásení hneď', 'Windows po prihlásení čaká niekoľko sekúnd, kým spustí appky zo spúšťania. Na SSD je to čakanie zbytočné, plocha je skôr použiteľná.', 'big', 'responsive', false, '', false, 'rocket'),
@@ -219,9 +261,12 @@
         }
         case 'quick_check': return {
           caches: [
-            { label: 'Dočasné súbory', hint: '', path: 'C:\\Users\\Alex\\AppData\\Local\\Temp', size: 6.3 * GB, files: 12000, how: 'contents' },
-            { label: 'Adobe – media cache (Premiere, After Effects)', hint: '', path: '', size: 12.6 * GB, files: 800 },
-            { label: 'Stiahnuté aktualizácie Windowsu', hint: '', path: '', size: 3.4 * GB, files: 200 },
+            { label: 'Dočasné súbory', hint: '', path: 'C:\\Users\\Alex\\AppData\\Local\\Temp', size: 6.3 * GB, files: 12000, how: 'contents', paths: [{ path: 'C:\\Users\\Alex\\AppData\\Local\\Temp', size: 5 * GB }, { path: 'C:\\Windows\\Temp', size: 1.3 * GB }] },
+            { label: 'Spotify – cache', hint: 'Skladby, ktoré si počúval online.', path: 'C:\\Users\\Alex\\AppData\\Local\\Spotify\\Data', size: 1.4 * GB, files: 900, how: 'contents' },
+            { label: 'Stará verzia Windowsu', hint: '', path: 'C:\\Windows.old', size: 22 * GB, files: 90000, how: 'windows' },
+            { label: 'Vývojárske nástroje – cache (npm, pip, Gradle…)', hint: 'Stiahnuté balíky. Pri ďalšom zostavení projektu sa stiahnu znova.', path: 'C:\\Users\\Alex\\AppData\\Local\\npm-cache', size: 2.6 * GB, files: 9000, how: 'careful' },
+            { label: 'Adobe – media cache (Premiere, After Effects)', hint: '', path: 'C:\\Users\\Alex\\AppData\\Roaming\\Adobe\\Common\\Media Cache Files', size: 12.6 * GB, files: 800, how: 'contents' },
+            { label: 'Stiahnuté aktualizácie Windowsu', hint: '', path: 'C:\\Windows\\SoftwareDistribution\\Download', size: 3.4 * GB, files: 200, how: 'contents' },
             { label: 'Shader cache grafiky', hint: '', path: 'C:\\Users\\Alex\\AppData\\Local\\NVIDIA\\DXCache', size: 2.1 * GB, files: 400, how: 'contents' },
           ],
           installers: [
@@ -294,7 +339,7 @@
           { path: 'C:\\Program Files\\Steam\\steamapps\\common\\Baldurs Gate 3', before: 0, after: 128 * GB, delta: 128 * GB },
           { path: 'C:\\Users\\Alex\\Downloads', before: 52 * GB, after: 38 * GB, delta: -14 * GB },
         ] };
-        case 'storage_clean': return args.items.map((it) => { const i = mockCaches.findIndex((c) => c.path === it.path); const f = i >= 0 ? mockCaches[i].size : 3 * GB; if (i >= 0) mockCaches.splice(i, 1); mockChanges.push({ at: Date.now() / 1000, id: (it.kind === 'cache' ? 'clean:' : it.kind === 'bin' ? 'bin' : 'trash:') + it.path, name: it.label, toggle: null, enabled: false, undone: false, detail: (it.kind === 'trash' ? 'Do Koša · ' : 'Uvoľnené ') + (f / GB).toFixed(1).replace('.', ',') + ' GB' }); return { ok: true, error: null, elevated: false, freed: f }; });
+        case 'storage_clean': return args.items.map((it) => { if (it.kind === 'trash' && /final_v3/.test(it.path) && !it.permanent) return { ok: false, error: '[natrvalo] Nezmestí sa do Koša, Windows by to zmazal natrvalo.' }; const i = mockCaches.findIndex((c) => c.path === it.path); const f = i >= 0 ? mockCaches[i].size : 3 * GB; if (i >= 0) mockCaches.splice(i, 1); mockChanges.push({ at: Date.now() / 1000, id: (it.kind === 'cache' ? 'clean:' : it.kind === 'bin' ? 'bin' : 'trash:') + it.path, name: it.label, toggle: null, enabled: false, undone: false, detail: (it.kind === 'move' ? 'Presunuté · ' : it.kind === 'trash' ? 'Do Koša · ' : 'Uvoľnené ') + (f / GB).toFixed(1).replace('.', ',') + ' GB' }); return { ok: true, error: null, elevated: false, freed: f }; });
         case 'store_get': return localStorage.getItem('store:' + args.key);
         case 'store_set': localStorage.setItem('store:' + args.key, args.value); return null;
         case 'setup_status': {
@@ -330,6 +375,33 @@
         case 'open_system': return null;
         case 'tune_watch': return !!args.since;
         case 'tweaks_list': return mockTweaks.map((t) => ({ ...t }));
+        case 'changes_undo_run': { let ok = 0; mockChanges.filter((c) => c.run === args.run && c.toggle && !c.undone).forEach((c) => { c.undone = true; ok++; const it = mockAuto.find((x) => x.id === c.id); if (it) it.enabled = !c.enabled; const tw = mockTweaks.find((x) => 'tweak:' + x.key === c.id); if (tw) tw.on = !c.enabled; }); return { ok, failed: 0, error: null }; }
+        case 'guard_get': return { ...mockGuard };
+        case 'guard_set': mockGuard = args.settings; return null;
+        case 'dupes_start': dupAt = Date.now(); mockDup = [
+          { size: 18.4 * GB, files: [{ path: 'C:\\Users\\Alex\\Videos\\ShapeFX\\Klient X\\export_final_v3.mov', age_days: 40, keep: true }, { path: 'C:\\Users\\Alex\\Downloads\\export_final_v3 (1).mov', age_days: 38, keep: false }] },
+          { size: 2.2 * GB, files: [{ path: 'C:\\Users\\Alex\\Videos\\Klipy\\ace.mp4', age_days: 200, keep: true }, { path: 'C:\\Users\\Alex\\Desktop\\ace.mp4', age_days: 20, keep: false }, { path: 'C:\\Users\\Alex\\Documents\\ace – kópia.mp4', age_days: 10, keep: false }] },
+        ]; return 412;
+        case 'dupes_status': { if (!mockDup) return { phase: 'idle', total: 0, read: 0, files: 0, groups: [], extra: 0 }; const f = Math.min(1, (Date.now() - dupAt) / (window.MOCK_SCAN_MS ?? 1500)); const groups = f >= 1 ? mockDup : []; return { phase: f >= 1 ? 'done' : 'running', total: 43 * GB, read: f * 43 * GB, files: 412, groups, extra: groups.reduce((a, g) => a + g.size * (g.files.length - 1), 0) }; }
+        case 'dupes_cancel': mockDup = null; return null;
+        case 'pick_folder': return 'D:\\Archív';
+        case 'programs_list': return mockPrograms.map((p) => ({ ...p }));
+        case 'programs_sizes': return { 'HKLM32|Gone': 210 * MB };
+        case 'leftovers_find': return args.programs.flatMap((p) => mockLeft(p.name));
+        case 'leftovers_old': return [LF('folder', 'C:\\Program Files\\Lightshot', 'Lightshot', 'Prázdny priečinok.', 0, 'sure'), LF('folder', 'C:\\Program Files (x86)\\Origin', 'Origin', 'Nie je v ňom žiadny program, len zvyšné súbory.', 34 * MB, 'likely'), LF('folder', 'D:\\Tools\\Rufus', 'Rufus', 'Medzi nainštalovanými ho nevidím. Môže to byť aj prenosná appka, ktorú používaš.', 4 * MB, 'maybe'), LF('entry', 'HKLM32|Gone', 'Záznam „Razer Cortex“ medzi nainštalovanými', 'Jeho odinštalátor už neexistuje, ostal len riadok v zozname.', 0, 'sure')];
+        case 'open_backups': case 'reveal_path': case 'virustotal': return null;
+        case 'risk_check': await new Promise((r) => setTimeout(r, 300)); return mockRisk;
+        case 'net_host': return args.ip.startsWith('142') ? 'lhr25s33-in-f1.1e100.net' : null;
+        case 'defender_scan': await new Promise((r) => setTimeout(r, 400)); return { clean: false, text: 'Defender v ňom našiel hrozbu. Otvor Zabezpečenie Windows a nechaj ju odstrániť.' };
+        case 'updates_list': return mockUpd;
+        case 'security_state': return { antivirus: ['Windows Defender'], realtime: true, definitions_age: 1, tamper: true, firewall: true, uac: true, secure_boot: false, bitlocker: 2, update_age: 61, smartscreen: true };
+        case 'batteries': return location.search.includes('laptop') ? [{ name: 'DELL', design: 60000, full: 42000, cycles: 512 }] : [];
+        case 'extensions_list': return [
+          { browser: 'Chrome', profile: 'Default', id: 'cjpalhdlnbpafiamejdnhcphjbkeiagm', name: 'uBlock Origin Lite', version: '2026.1', enabled: true, sideloaded: false, forced: false, all_sites: true, powers: [] },
+          { browser: 'Chrome', profile: 'Default', id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', name: 'Super Kupóny', version: '1.4', enabled: true, sideloaded: true, forced: false, all_sites: true, powers: ['číta prihlásenia', 'číta históriu'] },
+          { browser: 'Edge', profile: 'Default', id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', name: 'Acrobat', version: '24', enabled: false, sideloaded: false, forced: true, all_sites: true, powers: ['spúšťa program v PC'] },
+        ];
+        case 'cpu_temp': return location.search.includes('temp') ? { celsius: 61, source: 'MSI Afterburner' } : null;
         case 'save_card': return 'C:\\Users\\Alex\\Pictures\\WhatsInside\\WhatsInside-PC-1760900000.png';
         case 'procs_snapshot': return procs();
         case 'autostart_list': return mockAuto.map((x) => ({ ...x }));
@@ -337,9 +409,10 @@
         case 'changes_undo': { const c = mockChanges[args.index]; c.undone = true; const it = mockAuto.find((x) => x.id === c.id); if (it) it.enabled = !c.enabled; const tw = c.toggle && mockTweaks.find((x) => 'tweak:' + x.key === c.id); if (tw) tw.on = !c.enabled; return null; }
         case 'actions_apply': {
           const step = window.MOCK_STEP_MS ?? 450, out = [];
+          mockRun = args.run || null;
           mockProgress = { done: 0, total: args.actions.length, current: null };
           for (const a of args.actions) {
-            mockProgress.current = a.name || null;
+            mockProgress.current = a.name || a.label || a.item?.title || null;
             if (a.op === 'winget') await new Promise((r) => setTimeout(r, step * 3));
             else await new Promise((r) => setTimeout(r, step / 3));
             if (a.op === 'winget') {

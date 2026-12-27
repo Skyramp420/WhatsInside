@@ -227,7 +227,7 @@ navButtons.forEach((b) => (b.onclick = () => setView(b.dataset.view)));
 /* ========================================================== STORAGE */
 const st = {
   drives: [], status: null, listing: null, tab: 'dirs', top: [], caches: [], owners: null, old: [],
-  timer: null, drive: null, colors: new Map(), rects: new Map(), query: '', results: null, flash: null,
+  sel: new Map(), dup: null, dupTimer: null, timer: null, drive: null, colors: new Map(), rects: new Map(), query: '', results: null, flash: null,
 };
 const PALETTE = ['var(--blue)', 'var(--mint)', 'var(--lilac)', 'var(--amber)', 'var(--accent)'];
 
@@ -253,6 +253,7 @@ const TABS = [
   ['files', 'Najväčšie súbory'],
   ['old', 'Staré súbory'],
   ['cache', 'Na uvoľnenie'],
+  ['dupes', 'Duplikáty'],
   ['growth', 'Čo narástlo'],
 ];
 
@@ -325,6 +326,7 @@ function renderStorage() {
       <div class="legend"><span style="--c:var(--lilac)">Hry</span><span style="--c:var(--blue)">Programy</span><span style="--c:var(--amber)">Dá sa uvoľniť</span><span style="--c:var(--faint)">Systém</span><span style="--c:var(--teal)">Ostatné priečinky</span><span style="--c:var(--muted)">Súbory</span></div>
       <div class="tabrow"><div class="seg" id="stab"><div class="knob"></div>${TABS.map(([k, l]) => `<button data-k="${k}" class="${st.tab === k ? 'on' : ''}">${l}</button>`).join('')}</div><span id="resultsInfo"></span></div>
       <div class="card list" id="slist"></div>
+      <div class="setupbar selbar" id="selBar" hidden></div>
       ${notes.length ? `<div class="note">${notes.map(esc).join('<br>')}</div>` : ''}
       <div class="note">Veľkosti sú logické. Priečinok Windows\\WinSxS môže vyzerať väčší, než naozaj je (pevné odkazy). Hľadám medzi priečinkami a súbormi nad 1 MB.</div>`;
     seg($('#stab'), (k) => { st.tab = k; clearSearch(false); renderList(true); });
@@ -357,6 +359,10 @@ async function startScan(root) {
   st.colors.clear();
   st.query = '';
   st.results = null;
+  st.sel.clear();
+  st.dup = null;
+  clearTimeout(st.dupTimer);
+  invoke('dupes_cancel').catch(() => {});
   try {
     const fast = localStorageGet('fastScan') !== 'off' && (st.drive?.fs || '').toUpperCase() === 'NTFS';
     await invoke('storage_start', { root, fast });
@@ -595,6 +601,7 @@ function drawTreemap(mode = null, fromRect = null, prev = null) {
       el.onmousemove = (e) => showTip(tmTip(n, l.node.size), e.clientX, e.clientY);
       el.onmouseleave = hideTip;
       if (n.kind === 'dir' && n.id != null) el.onclick = () => { hideTip(); openNode(n.id); };
+      if (n.id != null && (n.kind === 'dir' || n.kind === 'file')) el.oncontextmenu = (e) => { e.preventDefault(); hideTip(); itemMenu(e, { path: `${l.path.replace(/\\$/, '')}\\${n.name}`, name: n.name, size: n.size, id: n.kind === 'dir' ? n.id : null }); };
       $$('.pv a', el).forEach((a) => (a.onclick = (e) => { e.stopPropagation(); hideTip(); openNode(+a.dataset.id); }));
       layer.appendChild(el);
     });
@@ -635,7 +642,7 @@ function drawTreemap(mode = null, fromRect = null, prev = null) {
 
 const SYSFILES = {
   'pagefile.sys': 'Stránkovací súbor Windowsu. Nemaž ho.',
-  'hiberfil.sys': 'Hibernácia. Ak ju nepoužívaš, vypneš ju príkazom powercfg /h off.',
+  'hiberfil.sys': 'Hibernácia. Ak ju nepoužívaš, vypneš ju vo Windows → Praktické funkcie.',
   'swapfile.sys': 'Súčasť Windowsu. Nemaž ho.',
   'memory.dmp': 'Výpis po páde systému. Dá sa zmazať.',
 };
@@ -645,10 +652,11 @@ function splitPath(p) {
   return [p.slice(cut + 1), p.slice(0, cut)];
 }
 
+const pickBox = (path, size) => `<input type="checkbox" class="pick" data-size="${size}" ${st.sel.has(path) ? 'checked' : ''} title="Vybrať">`;
 function fileRow(path, size, max, i, extra = '') {
   const [name, dir] = splitPath(path);
   const hint = SYSFILES[name.toLowerCase()];
-  return `<div class="lrow path land" style="--i:${Math.min(i, 14)}" data-path="${esc(path)}"><span class="ic">${ICON.file}</span>
+  return `<div class="lrow path land" style="--i:${Math.min(i, 14)}" data-path="${esc(path)}">${pickBox(path, size)}<span class="ic">${ICON.file}</span>
     <span class="nm">${esc(name)} <span class="dim">${esc(hint || dir)}</span></span>
     <div class="bar"><i style="width:${((size / max) * 100).toFixed(1)}%;background:var(--blue)"></i></div>
     <span class="sz num">${bytes(size)}</span><span class="pct">${extra}</span>
@@ -658,30 +666,157 @@ function fileRow(path, size, max, i, extra = '') {
 function bindTrash(box) {
   $$('.lrow[data-path] .trash', box).forEach((b) => (b.onclick = (e) => {
     e.stopPropagation();
-    const path = b.closest('.lrow').dataset.path;
-    const [name] = splitPath(path);
-    const m = modal(`<h3>Presunúť do Koša?</h3><p class="mp"><b>${esc(name)}</b><br>${esc(path)}</p>
-      <p class="mp">Miesto sa uvoľní, až keď Kôš vysypeš. Dovtedy sa dá súbor obnoviť.</p>
-      <div class="mact"><button class="btn" data-close>Zrušiť</button><button class="btn danger" id="trGo">Do Koša</button></div>`);
-    $('#trGo', m).onclick = () => { closeModal(); cleanItems([{ kind: 'trash', path, label: name }]); };
+    const row = b.closest('.lrow');
+    trashItems([{ path: row.dataset.path, name: splitPath(row.dataset.path)[0], size: +($('.pick', row)?.dataset.size || 0) }]);
+  }));
+  bindPicks(box);
+}
+
+/* ---- selecting several things at once */
+function bindPicks(box) {
+  $$('.pick', box).forEach((c) => {
+    c.onclick = (e) => e.stopPropagation();
+    c.onchange = () => {
+      const p = c.closest('[data-path]').dataset.path;
+      c.checked ? st.sel.set(p, +c.dataset.size) : st.sel.delete(p);
+      renderSel();
+    };
+  });
+}
+function renderSel() {
+  const bar = $('#selBar');
+  if (!bar) return;
+  const n = st.sel.size;
+  bar.hidden = !n;
+  if (!n) return;
+  const total = [...st.sel.values()].reduce((a, b) => a + b, 0);
+  bar.innerHTML = `<div class="sbsum"><span>${ICON.check}<b class="num">${n}</b> ${plural(n, 'položka', 'položky', 'položiek')}</span><span><b class="num">${bytes(total)}</b></span><button class="btn small ghost" id="selNone">Zrušiť výber</button></div>
+    <div class="selacts"><button class="btn" id="selMove">${ICON.dir}Presunúť…</button><button class="btn danger" id="selTrash">${ICON.trash}Do Koša</button></div>`;
+  bar.classList.add('lit');
+  const items = () => [...st.sel].map(([path, size]) => ({ path, size, name: splitPath(path)[0] }));
+  $('#selNone').onclick = () => { st.sel.clear(); $$('#slist .pick').forEach((c) => (c.checked = false)); renderSel(); };
+  $('#selMove').onclick = () => moveItems(items());
+  $('#selTrash').onclick = () => trashItems(items());
+}
+const nameList = (items) => `<div class="mlist">${items.slice(0, 60).map((x) => `<div class="mrow"><span></span><div><b>${esc(x.name)}</b><span>${esc(x.path)}</span></div><span class="num">${x.size ? bytes(x.size) : ''}</span></div>`).join('')}${items.length > 60 ? `<p class="mp">… a ďalších ${items.length - 60}</p>` : ''}</div>`;
+
+function trashItems(items) {
+  const total = items.reduce((a, x) => a + (x.size || 0), 0);
+  const m = modal(`<h3>${items.length > 1 ? `Presunúť do Koša ${items.length} ${plural(items.length, 'položku', 'položky', 'položiek')}?` : 'Presunúť do Koša?'}</h3>${nameList(items)}
+    <p class="mp">Miesto${total ? ` (${bytes(total)})` : ''} sa uvoľní, až keď Kôš vysypeš. Dovtedy sa dá všetko obnoviť. Ak sa niečo do Koša nezmestí, najprv sa opýtam.</p>
+    <div class="mact"><button class="btn" data-close>Zrušiť</button><button class="btn danger" id="trGo">Do Koša</button></div>`);
+  $('#trGo', m).onclick = () => { closeModal(); cleanItems(items.map((x) => ({ kind: 'trash', path: x.path, label: x.name }))); };
+}
+
+async function moveItems(items) {
+  const dest = await invoke('pick_folder', { title: 'Kam to presunúť?' }).catch(() => null);
+  if (!dest) return;
+  const m = modal(`<h3>Presunúť do ${esc(dest)}?</h3>${nameList(items)}
+    <p class="mp">Pri inom disku sa súbory skopírujú a potom sa odtiaľto odstránia, priebeh ukáže Windows. Projekty v strihacom programe budú po presune súbory hľadať na novom mieste.</p>
+    <div class="mact"><button class="btn" data-close>Zrušiť</button><button class="btn primary" id="mvGo">Presunúť</button></div>`);
+  $('#mvGo', m).onclick = () => { closeModal(); cleanItems(items.map((x) => ({ kind: 'move', path: x.path, label: x.name, dest }))); };
+}
+
+/** Right-click menu of a tile or row. */
+function itemMenu(e, it) {
+  $$('.ctx').forEach((x) => x.remove());
+  const el = document.createElement('div');
+  el.className = 'ctx';
+  const picked = st.sel.has(it.path);
+  el.innerHTML = `<b>${esc(it.name)}</b>
+    ${it.id != null ? `<button data-c="open">${ICON.dir}Otvoriť tu</button>` : ''}
+    <button data-c="rev">${ICON.reveal}Ukázať v Prieskumníkovi</button>
+    <button data-c="pick">${ICON.check}${picked ? 'Zrušiť výber' : 'Pridať do výberu'}</button>
+    <button data-c="move">${ICON.dir}Presunúť…</button>
+    <button data-c="trash" class="dng">${ICON.trash}Do Koša</button>`;
+  document.body.appendChild(el);
+  const r = el.getBoundingClientRect();
+  el.style.left = `${Math.min(e.clientX, innerWidth - r.width - 8)}px`;
+  el.style.top = `${Math.min(e.clientY, innerHeight - r.height - 8)}px`;
+  const close = () => { el.remove(); removeEventListener('pointerdown', out, true); removeEventListener('keydown', key, true); };
+  const out = (x) => { if (!el.contains(x.target)) close(); };
+  const key = (x) => { if (x.key === 'Escape') close(); };
+  addEventListener('pointerdown', out, true);
+  addEventListener('keydown', key, true);
+  $$('button', el).forEach((b) => (b.onclick = () => {
+    close();
+    const c = b.dataset.c;
+    if (c === 'open') openNode(it.id);
+    else if (c === 'rev') reveal(it.path);
+    else if (c === 'pick') { picked ? st.sel.delete(it.path) : st.sel.set(it.path, it.size); renderSel(); renderList(false); }
+    else if (c === 'move') moveItems([it]);
+    else trashItems([it]);
   }));
 }
 
 /** Runs cleaning, shows what it freed and refreshes the storage view. */
+const NO_BIN = '[natrvalo]';
 async function cleanItems(items) {
   let res;
+  const long = items.some((i) => i.kind === 'windows_old' || i.kind === 'move');
+  if (long) setStatus(items[0].kind === 'move' ? 'Presúvam súbory' : 'Odstraňujem starý Windows', 'Môže to trvať pár minút.', 'amber');
   try { res = await invoke('storage_clean', { items }); }
-  catch (e) { toast(String(e), 'err'); return; }
+  catch (e) { toast(String(e), 'err'); if (long) idleStatus(); return; }
+  if (long) idleStatus();
+  const done = items.filter((_, i) => res[i].ok);
   const freed = res.filter((r) => r.ok).reduce((a, r) => a + (r.freed || 0), 0);
-  const bad = res.find((r) => !r.ok);
-  if (res.some((r) => r.ok)) toast(items.every((i) => i.kind === 'trash') ? `Presunuté do Koša: ${bytes(freed)}` : `Uvoľnené ${bytes(freed)}`);
+  const noBin = items.filter((_, i) => (res[i].error || '').startsWith(NO_BIN));
+  const bad = res.find((r) => !r.ok && !(r.error || '').startsWith(NO_BIN));
+  if (done.length) {
+    toast(done.every((i) => i.kind === 'move') ? `Presunuté: ${done.length}`
+      : done.every((i) => i.kind === 'trash' && !i.permanent) ? `Presunuté do Koša: ${bytes(freed)}` : `Uvoľnené ${bytes(freed)}`);
+  }
   if (bad) toast(bad.error || 'Niečo sa nepodarilo.', 'err');
+  done.forEach((i) => st.sel.delete(i.path));
   if (st.status?.phase === 'done') {
     [st.top, st.caches, st.old] = await Promise.all([invoke('storage_top_files'), invoke('storage_caches'), invoke('storage_old')]);
+    if (st.dup?.phase === 'done') st.dup = await invoke('dupes_status').catch(() => null);
     if (st.listing) await openNode(st.listing.node.id, { keepTab: true, keepList: true });
     renderList(false);
   }
   helperDirty = true;
+  // Things too big for the Recycle Bin: Windows would destroy them, so ask first.
+  if (noBin.length) {
+    const m = modal(`<h3>Toto sa do Koša nezmestí</h3>${nameList(noBin.map((i) => ({ path: i.path, name: i.label })))}
+      <p class="mnote">${ICON.warn}Ak budeš pokračovať, zmaže sa to natrvalo a nepôjde to obnoviť.</p>
+      <div class="mact"><button class="btn primary" data-close>Nechať tak</button><button class="btn danger" id="nbGo">Zmazať natrvalo</button></div>`);
+    $('#nbGo', m).onclick = () => { closeModal(); cleanItems(noBin.map((i) => ({ ...i, permanent: true }))); };
+  }
+}
+
+/* ---- duplicates */
+async function startDupes() {
+  try { await invoke('dupes_start'); } catch (e) { toast(String(e), 'err'); return; }
+  st.dup = { phase: 'running', total: 0, read: 0, files: 0, groups: [] };
+  renderList();
+  pollDupes();
+}
+async function pollDupes() {
+  clearTimeout(st.dupTimer);
+  st.dup = await invoke('dupes_status').catch(() => null);
+  if (st.tab === 'dupes' && !st.results) renderList(st.dup?.phase === 'done');
+  if (st.dup?.phase === 'running') st.dupTimer = setTimeout(pollDupes, 400);
+}
+function renderDupes(box, animate) {
+  const d = st.dup;
+  if (!d || d.phase === 'idle') {
+    box.innerHTML = `<div class="empty">${ICON.layers}<b>Nájdem súbory, ktoré máš viackrát</b><p>Porovnávam ich celý obsah, nie názov ani dátum. Programy, hry a systém vynechám, tie majú kópie zámerne. Pri veľkých videách to chvíľu trvá.</p><button class="btn primary" id="dupGo">Hľadať duplikáty</button></div>`;
+    $('#dupGo').onclick = startDupes;
+    return;
+  }
+  if (d.phase === 'running') {
+    box.innerHTML = `<div class="empty">${ICON.layers}<b>Porovnávam súbory…</b><p>${d.total ? `Prečítané ${bytes(d.read)} z ${bytes(d.total)}` : `Kandidátov: ${sk(d.files)}`}</p><div class="bar ${d.total ? '' : 'indet'}" style="max-width:360px;margin:12px auto"><i style="width:${d.total ? (d.read / d.total) * 100 : 30}%"></i></div><button class="btn small" id="dupStop">Zastaviť</button></div>`;
+    $('#dupStop').onclick = async () => { clearTimeout(st.dupTimer); await invoke('dupes_cancel'); st.dup = null; renderList(); };
+    return;
+  }
+  if (!d.groups.length) { box.innerHTML = `<div class="empty">${ICON.check}Žiadne duplikáty som nenašiel.</div>`; return; }
+  const shown = d.groups.slice(0, 200);
+  box.innerHTML = `<div class="cache" style="padding-bottom:6px"><div><div class="t">Kópie navyše zaberajú ${bytes(d.extra)}</div><div class="h">V každej skupine nechávam jeden súbor, ostatné si môžeš vybrať. Pred zmazaním ti ukážem zoznam.</div></div><button class="btn primary" id="dupAll">${ICON.check}Vybrať kópie navyše</button></div>` +
+    shown.map((g, i) => `<div class="dgroup${animate ? ' land' : ''}" style="--i:${Math.min(i, 14)}"><div class="lsec">${g.files.length}× ${bytes(g.size)}<span class="num">navyše ${bytes(g.size * (g.files.length - 1))}</span></div>` +
+      g.files.map((f) => { const [n, dir] = splitPath(f.path); return `<div class="lrow path dup" data-path="${esc(f.path)}">${pickBox(f.path, g.size)}<span class="ic">${ICON[tileIcon({ kind: 'file', name: n })] || ICON.file}</span><span class="nm">${esc(n)} <span class="dim">${esc(dir)}</span></span><span class="pct">${age(f.age_days)}</span>${f.keep ? '<span class="badge needed">Nechať</span>' : '<span></span>'}<span class="racts"><button class="btn icon ghost rev" title="Ukázať v Prieskumníkovi">${ICON.reveal}</button></span></div>`; }).join('') + '</div>').join('') +
+    (d.groups.length > shown.length ? `<div class="note" style="padding:0 16px 10px">Ukazujem 200 najväčších skupín z ${sk(d.groups.length)}.</div>` : '');
+  bindReveal(box); bindPicks(box);
+  $('#dupAll').onclick = () => { d.groups.forEach((g) => g.files.filter((f) => !f.keep).forEach((f) => st.sel.set(f.path, g.size))); renderList(false); };
 }
 
 function bindReveal(box) {
@@ -691,6 +826,7 @@ function bindReveal(box) {
 function renderList(animate = false) {
   const box = $('#slist'), l = st.listing;
   if (!box || !l) return;
+  renderSel();
   const info = $('#resultsInfo');
   info.innerHTML = '';
   const land = (i) => (animate ? ` land" style="--i:${Math.min(i, 14)}` : '');
@@ -725,14 +861,16 @@ function renderList(animate = false) {
       const canReveal = c.kind === 'dir' || c.kind === 'file';
       const extra = c.kind === 'dir' ? `<small>${sk(c.files)} ${plural(c.files, 'súbor', 'súbory', 'súborov')}</small>` : '';
       const tag = c.tag && c.tag.kind !== 'app_data' && !(c.tag.kind === 'system' && l.node.id !== 0) ? tagPill(c.tag) : '';
-      return `<div class="lrow ${c.kind === 'dir' && c.id != null ? 'click' : ''}${land(i)}" data-id="${c.id ?? ''}" data-kind="${c.kind}" data-name="${esc(c.name)}">
-        <span class="ic ${c.kind === 'dir' ? 'dir' : ''}">${ICON[c.kind] || ICON.file}</span>
+      return `<div class="lrow ${c.kind === 'dir' && c.id != null ? 'click' : ''}${land(i)}" data-id="${c.id ?? ''}" data-kind="${c.kind}" data-name="${esc(c.name)}" ${canReveal ? `data-path="${esc(`${l.path.replace(/\\$/, '')}\\${c.name}`)}"` : ''}>
+        ${canReveal ? pickBox(`${l.path.replace(/\\$/, '')}\\${c.name}`, c.size) : '<span></span>'}<span class="ic ${c.kind === 'dir' ? 'dir' : ''}">${ICON[c.kind] || ICON.file}</span>
         <span class="nm">${esc(c.name)}${tag}${extra}</span>
         <div class="bar"><i style="width:${(share * 100).toFixed(1)}%;background:${c.kind === 'dir' ? 'var(--accent)' : 'var(--faint)'}"></i></div>
         <span class="sz num">${bytes(c.size)}</span><span class="pct num">${sk(share * 100, share < 0.1 ? 1 : 0)} %</span>
         <span>${canReveal ? `<button class="btn icon ghost rev" title="Otvoriť v Prieskumníkovi">${ICON.reveal}</button>` : ''}</span></div>`;
     }).join('');
+    bindPicks(box);
     $$('.lrow', box).forEach((r) => {
+      if (r.dataset.path) r.oncontextmenu = (e) => { e.preventDefault(); itemMenu(e, { path: r.dataset.path, name: r.dataset.name, size: +$('.pick', r).dataset.size, id: r.dataset.kind === 'dir' ? +r.dataset.id : null }); };
       if (r.dataset.kind === 'dir' && r.dataset.id) r.onclick = () => openNode(+r.dataset.id);
       const b = $('.rev', r);
       if (b) b.onclick = (e) => { e.stopPropagation(); reveal(`${l.path.replace(/\\$/, '')}\\${r.dataset.name}`); };
@@ -751,7 +889,7 @@ function renderList(animate = false) {
     };
     box.innerHTML = block('Hry', o.games, 'game', 'Na tomto disku som nenašiel hry zo Steamu, Epicu, Xboxu, GOG, Riotu, Ubisoftu ani EA.') +
       block('Programy', o.apps.slice(0, 30), 'app', 'Žiadne programy v Program Files.') +
-      '<div class="note" style="padding:0 16px 10px">Hra, pri ktorej sa dlho nič nezmenilo, sa zrejme ani neaktualizovala, takže ju asi nehráš. Odinštaluj ju cez jej launcher.</div>';
+      '<div class="note" style="padding:0 16px 10px">Hra, pri ktorej sa dlho nič nezmenilo, sa zrejme ani neaktualizovala, takže ju asi nehráš. Odinštaluješ ju v Programoch.</div>';
     $$('.lrow[data-id]', box).forEach((r) => (r.onclick = () => openNode(+r.dataset.id, { keepTab: false })));
     bindReveal(box);
   } else if (st.tab === 'files') {
@@ -771,6 +909,8 @@ function renderList(animate = false) {
         <div class="lhint">Nezmenené viac ako rok. Neznamená to, že sú zbytočné: skontroluj, či ich ešte potrebuješ, prípadne ich presuň na iný disk.</div>` +
         old.map((o) => fileRow(o.path, o.size, max, animate ? i++ : 99, age(o.age_days))).join('') : '');
     bindReveal(box); bindTrash(box);
+  } else if (st.tab === 'dupes') {
+    renderDupes(box, animate);
   } else if (st.tab === 'growth') {
     const g = st.growth;
     if (!g || !g.since) { box.innerHTML = `<div class="empty">${ICON.clock}Toto je prvý sken tohto disku. Pri ďalšom skene ti ukážem, čo odvtedy narástlo.</div>`; return; }
@@ -790,20 +930,20 @@ function renderList(animate = false) {
     const safe = st.caches.filter((c) => c.how === 'contents');
     const safeTotal = safe.reduce((a, c) => a + c.size, 0);
     const btn = (c, i) => c.how === 'contents' || c.how === 'careful' ? `<button class="btn small ${c.how === 'careful' ? '' : 'primary'} clean" data-i="${i}">Vyčistiť</button>`
-      : c.how === 'bin' ? `<button class="btn small primary clean" data-i="${i}">Vysypať</button>` : '<span class="badge maybe" title="Toto bezpečne vyčistí len Windows">Cez Windows</span>';
+      : c.how === 'bin' ? `<button class="btn small primary clean" data-i="${i}">Vysypať</button>` : `<button class="btn small clean" data-i="${i}">Odstrániť</button>`;
     box.innerHTML = `<div class="cache" style="padding-bottom:6px"><div><div class="t">Spolu sa dá uvoľniť ${bytes(total)}</div>
       <div class="h">Cache sa maže natrvalo, appky si ju vytvoria znova. Súbory, ktoré sa práve používajú, preskočím.</div></div>
       ${safe.length ? `<button class="btn primary" id="cleanAll">${ICON.broom}Vyčistiť bezpečné (${bytes(safeTotal)})</button>` : ''}</div>` +
-      st.caches.map((c, i) => `<div class="cache${land(i)}" data-i="${i}"><div><div class="t">${esc(c.label)}${c.how === 'careful' ? '<span class="badge lv-amber">Zváž</span>' : ''}</div><div class="p">${esc(c.path)}</div><div class="h">${esc(c.hint)}</div></div>
+      st.caches.map((c, i) => `<div class="cache${land(i)}" data-i="${i}"><div><div class="t">${esc(c.label)}${c.how === 'careful' || c.how === 'windows' ? '<span class="badge lv-amber">Zváž</span>' : ''}</div><div class="p">${esc(c.path)}</div><div class="h">${esc(c.hint)}</div></div>
         <span class="num">${bytes(c.size)}</span>${btn(c, i)}<button class="btn icon ghost rv" title="Otvoriť v Prieskumníkovi">${ICON.reveal}</button></div>`).join('');
     $$('.cache[data-i] .rv', box).forEach((b) => (b.onclick = () => reveal(st.caches[+b.closest('.cache').dataset.i].path)));
     const confirmClean = (list) => {
-      const careful = list.filter((c) => c.how === 'careful');
+      const careful = list.filter((c) => c.how === 'careful' || c.how === 'windows');
       const m = modal(`<h3>Vyčistiť ${list.length > 1 ? `${list.length} položiek` : esc(list[0].label)}?</h3>
         <div class="mlist">${list.map((c) => `<div class="mrow"><span></span><div><b>${esc(c.label)}</b><span>${esc(c.path)}</span></div><span class="num">${bytes(c.size)}</span></div>`).join('')}</div>
         ${careful.length ? `<p class="mnote">${ICON.warn}${esc(careful[0].hint)}</p>` : '<p class="mp">Cache sa zmaže natrvalo, appky si ju vytvoria znova. Ak niektorá appka beží, jej súbory preskočím.</p>'}
         <div class="mact"><button class="btn" data-close>Zrušiť</button><button class="btn danger" id="clGo">Vyčistiť</button></div>`);
-      $('#clGo', m).onclick = () => { closeModal(); cleanItems(list.map((c) => ({ kind: c.how === 'bin' ? 'bin' : 'cache', path: c.path, label: c.label }))); };
+      $('#clGo', m).onclick = () => { closeModal(); cleanItems(list.map((c) => ({ kind: c.how === 'bin' ? 'bin' : c.how === 'windows' ? 'windows_old' : 'cache', path: c.path, label: c.label }))); };
     };
     $$('.cache[data-i] .clean', box).forEach((b) => (b.onclick = () => confirmClean([st.caches[+b.dataset.i]])));
     if ($('#cleanAll')) $('#cleanAll').onclick = () => confirmClean(safe);
@@ -891,11 +1031,11 @@ function renderProcs() {
     const open = pr.open.has(g.key);
     const n = g.procs.length;
     const killable = g.verdict !== 'system' && g.key !== 'WhatsInside';
-    const procs = g.procs.slice(0, 40).map((p) => `<div class="proc"><div><div>${esc(p.exe)} <span style="color:var(--faint)">· ${p.pid}</span>${killable ? `<button class="btn small ghost kill" data-pid="${p.pid}" data-exe="${esc(p.exe)}">Ukončiť</button>` : ''}</div>${p.path ? `<div class="path">${esc(p.path)}</div>` : ''}${p.services?.length ? `<div class="svcs">Služby: ${p.services.map(esc).join(', ')}</div>` : ''}</div>
+    const procs = g.procs.slice(0, 40).map((p) => `<div class="proc"><div><div>${esc(p.exe)} <span style="color:var(--faint)">· ${p.pid}</span>${killable ? `<button class="btn small ghost kill" data-pid="${p.pid}" data-exe="${esc(p.exe)}">Ukončiť</button>` : ''}</div>${p.path ? `<div class="path">${esc(p.path)}</div>` : ''}${netLine(p.pid)}${p.services?.length ? `<div class="svcs">Služby: ${p.services.map(esc).join(', ')}</div>` : ''}</div>
       <span class="r">${p.cpu >= 0.1 ? `${sk(p.cpu, 1)} %` : '–'}</span><span class="r">${p.ram ? bytes(p.ram) : '?'}</span><span class="r">${rate(p.io_bps)}</span></div>`).join('');
     const auto = autoOf(g);
     return `<div class="pgroup ${open ? 'open' : ''}" data-key="${esc(g.key)}">
-      <div class="prow"><div class="who"><svg class="chev" viewBox="0 0 12 12"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg><span class="gicon v-${g.verdict}">${ICON[procIcon(g)]}</span><span class="nm">${esc(g.name)}</span>${g.verdict === 'system' ? '' : badge(g.verdict)}${auto ? `<span class="badge auto" data-tip="Spúšťa sa so systémom: ${esc(auto.when)} (${esc(auto.source)})">${ICON.rocket}So systémom</span>` : ''}${n > 1 ? `<span class="cnt">${n} ${plural(n, 'proces', 'procesy', 'procesov')}</span>` : ''}</div>
+      <div class="prow"><div class="who"><svg class="chev" viewBox="0 0 12 12"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg><span class="gicon v-${g.verdict}">${ICON[procIcon(g)]}</span><span class="nm">${esc(g.name)}</span>${g.verdict === 'system' ? '' : badge(g.verdict)}${riskBadge(g)}${auto ? `<span class="badge auto" data-tip="Spúšťa sa so systémom: ${esc(auto.when)} (${esc(auto.source)})">${ICON.rocket}So systémom</span>` : ''}${n > 1 ? `<span class="cnt">${n} ${plural(n, 'proces', 'procesy', 'procesov')}</span>` : ''}</div>
       <span></span><span class="r ${g.cpu >= 10 ? 'hot' : g.cpu < 0.1 ? 'dim' : ''}">${g.cpu >= 0.1 ? `${sk(g.cpu, 1)} %` : '–'}</span>
       <span class="r">${g.ram ? bytes(g.ram) : '?'}</span><span class="r ${g.io_bps < 1024 ? 'dim' : ''}">${rate(g.io_bps)}</span></div>
       <div class="pdetail">${g.about ? `<div class="about">${esc(g.about)}</div>` : ''}${killable || auto ? `<div class="gact">${killable ? `<button class="btn small killall">Ukončiť${n > 1 ? ` všetky (${n})` : ''}</button>` : ''}${auto ? '<button class="btn small ghost toauto">Vypnúť zo spúšťania…</button>' : ''}</div>` : ''}${procs}${n > 40 ? `<div class="proc">… a ďalších ${n - 40}</div>` : ''}</div></div>`;
@@ -940,11 +1080,13 @@ function killProcs(list, name) {
   };
 }
 
-$('#idleBtn').onclick = idleCheck;
+$('#idleBtn').onclick = () => idleCheck(0.5);
+$('#idleLong').onclick = () => idleCheck(5);
 views.procs = {
   enter(filter) {
     if (filter) pr.filter = filter;
     placeSeg('#psort');
+    safetyEnter();
     if (!startupItems) invoke('autostart_list').then((x) => { startupItems = x; renderProcs(); }).catch(() => {});
     pollProcs().then(() => { clearTimeout(pr.timer); pr.timer = setTimeout(pollProcs, 600); });
   },
@@ -1306,7 +1448,7 @@ function renderPerf() {
   bindTips($('#perfBody'));
 }
 
-function rerenderTweaks() { if (current === 'windows') renderWindows(); else renderPerf(); }
+function rerenderTweaks() { if (current === 'windows') renderWindows(); else if (current === 'perf') renderPerf(); }
 
 async function applyTweaks(list, enable) {
   if (!list.length) return;
@@ -2560,16 +2702,18 @@ async function sampleIdle(onTick, N = 15) {
   return { cpu: total / n, ram: ram / n, ramTotal, procs: Math.round(count / n), list: [...acc.values()].map((a) => ({ ...a, cpu: a.cpu / n, io: a.io / n })) };
 }
 
-async function idleCheck() {
+async function idleCheck(minutes = 0.5) {
   if (idle.running) return;
   const box = $('#idleBox');
+  const secs = Math.round(minutes * 60);
+  const left = (s) => (s >= 90 ? `${Math.ceil(s / 60)} min` : `${s} s`);
   const r = await sampleIdle((k, N) => {
-    box.innerHTML = `<div class="card idlecard"><div class="ih"><span class="dot amber pulse"></span><div><b>Nesiahaj na PC, meriam ${(N - k) * 2} s</b><span>Sledujem, čo pracuje, keď nič nerobíš.</span></div></div><div class="bar"><i style="width:${(k / N) * 100}%"></i></div></div>`;
-  });
+    box.innerHTML = `<div class="card idlecard"><div class="ih"><span class="dot amber pulse"></span><div><b>${secs > 60 ? 'Pokojne pracuj ďalej' : 'Nesiahaj na PC'}, meriam ${left((N - k) * 2)}</b><span>${secs > 60 ? 'Sledujem, ktoré appky na pozadí pracujú stále, aj keď ich nepoužívaš.' : 'Sledujem, čo pracuje, keď nič nerobíš.'}</span></div></div><div class="bar"><i style="width:${(k / N) * 100}%"></i></div></div>`;
+  }, Math.max(15, Math.round(secs / 2)));
   const avg = r.cpu;
   const list = r.list.filter((a) => a.cpu >= 0.3 || a.io > 512 * 1024).sort((a, b) => b.cpu - a.cpu).slice(0, 10);
   box.innerHTML = `<div class="card idlecard land"><div class="ih"><span class="ricon s-${avg > 8 ? 'amber' : 'mint'}">${avg > 8 ? ICON.warn : ICON.check}</span><div>
-      <b>V pokoji procesor pracuje na <span data-n="${avg}" data-d="1">0</span> %</b><span>${avg > 8 ? 'To je viac, než by malo byť. Nižšie je, kto za to môže.' : avg > 3 ? 'V norme, pár vecí ale pracuje stále.' : 'Výborné, na pozadí skoro nič nebeží.'}</span></div>
+      <b>${secs > 60 ? `Priemer za ${left(secs)}: procesor` : 'V pokoji procesor pracuje'} na <span data-n="${avg}" data-d="1">0</span> %</b><span>${secs > 60 ? 'Nižšie sú appky, ktoré pracovali najviac. Čo nepoznáš alebo nepotrebuješ, vypni v Po spustení.' : avg > 8 ? 'To je viac, než by malo byť. Nižšie je, kto za to môže.' : avg > 3 ? 'V norme, pár vecí ale pracuje stále.' : 'Výborné, na pozadí skoro nič nebeží.'}</span></div>
       <button class="btn icon ghost" id="idleClose" title="Zavrieť">${ICON.x}</button></div>
     ${list.length ? `<div class="ilist">${list.map((a, i) => { const au = autoOf(a.g); return `<div class="irow land" style="--i:${i}"><span class="gicon v-${a.g.verdict}">${ICON[procIcon(a.g)]}</span><span class="in"><b>${esc(a.g.name)}</b>${badge(a.g.verdict)}${au ? '<span class="badge auto">So systémom</span>' : ''}</span><span class="num">${sk(a.cpu, 1)} %</span><span class="num dim">${rate(a.io)}</span></div>`; }).join('')}</div>` : ''}
     <p class="why">${list.some((a) => a.g.key === 'windows') ? 'Windows občas indexuje, aktualizuje alebo kontroluje Defenderom, to je v poriadku. ' : ''}Appky, ktoré pracujú stále a nepotrebuješ ich, zavri alebo vypni v Po spustení.</p></div>`;
@@ -2658,7 +2802,8 @@ const HKINDS = [
   ['startup', 'Spúšťanie', (c) => c.toggle && c.toggle.t !== 'tweak'],
   ['tweak', 'Úpravy', (c) => c.toggle?.t === 'tweak'],
   ['clean', 'Uvoľnené miesto', (c) => /^(clean|trash|bin)/.test(c.id)],
-  ['apps', 'Appky', (c) => !c.toggle && (c.id.startsWith('appx:') || c.id.startsWith('winget:'))],
+  ['apps', 'Appky', (c) => !c.toggle && /^(appx|winget|program|left):/.test(c.id)],
+  ['care', 'Údržba', (c) => /^(care:|move:|restore)/.test(c.id)],
   ['kill', 'Ukončené procesy', (c) => c.id.startsWith('kill:')],
 ];
 /** Bytes back out of "Uvoľnené 12,3 GB". */
@@ -2672,6 +2817,9 @@ function changeText(c) {
   const t = c.toggle;
   if (!t && c.id.startsWith('appx:')) return ['Odinštalované · späť z Microsoft Store', 'rec'];
   if (!t && c.id.startsWith('winget:')) return [c.detail || (c.enabled ? 'Nainštalované' : 'Odinštalované'), c.enabled ? 'mint' : 'rec'];
+  if (!t && c.id.startsWith('program:')) return ['Odinštalované', 'rec'];
+  if (!t && c.id.startsWith('left:')) return [c.detail || 'Zvyšok odstránený', 'rec'];
+  if (!t && /^(care|move):/.test(c.id)) return [c.detail || 'Hotovo', 'mint'];
   if (!t && c.id === 'restore') return [c.detail || 'Bod obnovenia', 'mint'];
   if (!t && /^(clean|trash|bin)/.test(c.id)) return [c.detail || 'Vyčistené', 'mint'];
   if (!t) return ['Proces ukončený', 'rec'];
@@ -2708,6 +2856,7 @@ function renderHistory() {
       <div class="card stat"><div class="k">Vrátené</div><div class="v num">${sk(all.filter((c) => c.undone).length)}</div></div>
       <div class="card stat"><div class="k">Uvoľnené miesto</div><div class="v num">${bytes(all.filter((c) => /^(clean|bin)/.test(c.id)).reduce((a, c) => a + parseFreed(c.detail), 0))}</div></div>
     </div>
+    ${runCards(all, latest)}
     <div class="card list" id="restoreBox"></div>
     <div class="chips">${HKINDS.map(([k, l, fn]) => { const n = all.filter(fn).length; return k !== 'all' && !n ? '' : `<button class="chip ${hi.filter === k ? 'on' : ''}" data-k="${k}">${l}<span class="n">${n}</span></button>`; }).join('')}</div>
     ${list.length ? (() => {
@@ -2718,7 +2867,7 @@ function renderHistory() {
         const [txt, dot] = changeText(c);
         const canUndo = c.toggle && !c.undone && latest.get(c.id) === c.i;
         const tw = c.toggle?.t === 'tweak' ? (tweakStates || []).find((x) => x.key === c.toggle.key) : null;
-        const hic = !c.toggle ? (c.id.startsWith('winget:') ? (c.enabled ? 'app' : 'trash') : c.id.startsWith('appx:') ? 'trash' : c.id === 'restore' ? 'shield' : c.id.startsWith('clean') || c.id === 'bin' ? 'broom' : c.id.startsWith('trash') ? 'trash' : 'x') : c.toggle.t === 'tweak' ? (tw?.icon || 'sparkle') : { approved: 'rocket', task: 'clock', service: 'gear' }[c.toggle.t] || 'rocket';
+        const hic = !c.toggle ? (c.id.startsWith('winget:') ? (c.enabled ? 'app' : 'trash') : c.id.startsWith('appx:') ? 'trash' : c.id === 'restore' ? 'shield' : c.id.startsWith('clean') || c.id === 'bin' ? 'broom' : /^(trash|program|left)/.test(c.id) ? 'trash' : c.id.startsWith('move') ? 'dir' : c.id.startsWith('care') ? 'gear' : 'x') : c.toggle.t === 'tweak' ? (tw?.icon || 'sparkle') : { approved: 'rocket', task: 'clock', service: 'gear' }[c.toggle.t] || 'rocket';
         out += `<div class="arow hrow ${c.undone ? 'isoff' : ''}"><span class="ricon s-${c.undone ? 'off' : dot}">${ICON[hic] || ICON.sparkle}</span>
           <div style="min-width:0"><div class="t">${esc(c.name)}${c.undone ? '<span class="badge off">Vrátené</span>' : ''}</div><div class="a">${esc(txt)}</div></div>
           <span class="time num">${new Date(c.at * 1000).toLocaleTimeString('sk-SK', { hour: '2-digit', minute: '2-digit' })}</span>
@@ -2726,7 +2875,7 @@ function renderHistory() {
       }
       return out + '</div>';
     })() : `<div class="card empty">${ICON.clock}Zatiaľ si cez WhatsInside nič nezmenil.</div>`}
-    <div class="note">História sa ukladá v priečinku %LOCALAPPDATA%\\WhatsInside. Ukončený proces sa vrátiť nedá, stačí appku znova spustiť.</div>`;
+    <div class="note">História sa ukladá v priečinku %LOCALAPPDATA%\\WhatsInside. Ukončený proces sa vrátiť nedá, stačí appku znova spustiť. Zálohy odstránených záznamov registra, služieb a úloh sú v priečinku backup, dvojklikom ich vrátiš. <button class="btn small ghost" id="openBackups">Otvoriť zálohy</button></div>`;
   $$('#historyBody .chip').forEach((b) => (b.onclick = () => { hi.filter = b.dataset.k; renderHistory(); }));
   $$('#historyBody [data-undo]').forEach((b) => (b.onclick = async () => {
     b.disabled = true;
@@ -2735,6 +2884,8 @@ function renderHistory() {
     startupItems = null; tweakStates = null; helperDirty = true;
     loadHistory();
   }));
+  $$('#historyBody [data-run]').forEach((b) => (b.onclick = () => undoRun(b.dataset.run, loadHistory)));
+  if ($('#openBackups')) $('#openBackups').onclick = () => invoke('open_backups').catch((e) => toast(String(e), 'err'));
   $('#historyCount').textContent = '';
   restoreCard();
 }
@@ -2763,10 +2914,12 @@ async function runHelper() {
     ]);
     await cl.settle();
     sb.report = stab;
+    op.quick = quick; op.facts = facts;
     startupItems = auto;
     if (sp) specs = sp;
     displays = ds;
     renderStartup();
+    renderOpt();
     renderHelper(buildAdvice({ facts, quick, snap, auto, drives, specs: sp, displays: ds, stab }));
     helperDirty = false;
   } catch (e) {
@@ -2775,22 +2928,23 @@ async function runHelper() {
   helperBusy = false;
 }
 
-/** Turns raw facts into plain-language advice. Every item says why and how. */
 function quickClean(caches) {
   const list = caches.filter((c) => c.how === 'contents');
   if (!list.length) { setView('storage'); return; }
   const total = list.reduce((a, c) => a + c.size, 0);
+  const spots = (c) => c.paths || [{ path: c.path, size: c.size }];
   const m = modal(`<h3>Vyčistiť ${bytes(total)}?</h3>
-    <div class="mlist">${list.map((c) => `<div class="mrow"><span></span><div><b>${esc(c.label)}</b><span>${esc(c.path)}</span></div><span class="num">${bytes(c.size)}</span></div>`).join('')}</div>
-    <p class="mp">Cache sa zmaže natrvalo, appky si ju vytvoria znova. Súbory, ktoré sa práve používajú, preskočím.</p>
+    <div class="mlist">${list.map((c) => `<div class="mrow"><span></span><div><b>${esc(c.label)}</b><span>${esc(c.path)}${spots(c).length > 1 ? ` a ďalšie ${spots(c).length - 1}` : ''}</span></div><span class="num">${bytes(c.size)}</span></div>`).join('')}</div>
+    <p class="mp">Cache sa zmaže natrvalo, appky si ju vytvoria znova. Čo sa práve používa alebo je v Temp menej ako deň, preskočím.</p>
     <div class="mact"><button class="btn" data-close>Zrušiť</button><button class="btn danger" id="qcGo">Vyčistiť</button></div>`);
   $('#qcGo', m).onclick = async () => {
     closeModal();
-    await cleanItems(list.map((c) => ({ kind: 'cache', path: c.path, label: c.label })));
+    await cleanItems(list.flatMap((c) => spots(c).map((p) => ({ kind: 'cache', path: p.path, label: c.label }))));
     helperDirty = true; runHelper();
   };
 }
 
+/** Turns raw facts into plain-language advice. Every item says why and how. */
 function buildAdvice({ facts, quick, snap, auto, drives, specs, displays, stab }) {
   const tips = [], ok = [];
   // Crashes and hardware errors from the event log
@@ -2815,7 +2969,8 @@ function buildAdvice({ facts, quick, snap, auto, drives, specs, displays, stab }
 
   // 2. Caches – full scan results win (they also find Resolve caches), else the quick check.
   const scanCaches = st.status?.phase === 'done' ? st.caches : null;
-  const caches = scanCaches || quick.caches;
+  // Only what really comes back by itself counts here; the rest is offered separately.
+  const caches = (scanCaches || quick.caches).filter((c) => c.how === 'contents');
   const cacheTotal = caches.reduce((a, c) => a + c.size, 0);
   if (cacheTotal > 1 * 2 ** 30) {
     const top = [...caches].sort((a, b) => b.size - a.size).slice(0, 4);
@@ -2835,11 +2990,26 @@ function buildAdvice({ facts, quick, snap, auto, drives, specs, displays, stab }
       list: inst.slice(0, 4).map((o) => [splitPath(o.path)[0], bytes(o.size)]) });
   }
 
+  const oldWin = (scanCaches || quick.caches).find((c) => c.how === 'windows');
+  if (oldWin && oldWin.size > 1 * 2 ** 30) {
+    tips.push({ level: 'low', icon: 'win', gain: oldWin.size, title: `Stará verzia Windowsu zaberá ${bytes(oldWin.size)}`,
+      text: 'Zostala po veľkej aktualizácii, aby sa dalo vrátiť späť. Ak ti nový Windows funguje, netreba ju. Po odstránení sa už k starej verzii vrátiť nedá.',
+      action: { label: 'Odstrániť', run: () => {
+        const m = modal(`<h3>Odstrániť starú verziu Windowsu?</h3><p class="mp">Uvoľní sa asi ${bytes(oldWin.size)}. K predchádzajúcej verzii sa už nebude dať vrátiť. Urobí to Čistenie disku od Microsoftu, trvá to pár minút.</p><div class="mact"><button class="btn" data-close>Zrušiť</button><button class="btn danger" id="woGo">Odstrániť</button></div>`);
+        $('#woGo', m).onclick = async () => { closeModal(); await cleanItems([{ kind: 'windows_old', path: oldWin.path, label: oldWin.label }]); runHelper(); };
+      } } });
+  }
+
   // 4. Hibernation file
   if (facts.hibernation && facts.hiberfil_bytes > 4 * 2 ** 30) {
     tips.push({ level: 'low', icon: 'bolt', gain: facts.hiberfil_bytes, title: `Hibernácia zaberá ${bytes(facts.hiberfil_bytes)}`,
       text: 'Ak PC nedávaš do hibernácie (bežné uspanie nie je hibernácia), tento súbor netreba.',
-      steps: ['Otvor Terminál ako správca a spusti: powercfg /h off', 'Vypne to aj „Rýchle spustenie“. Na NVMe disku to nespoznáš.'] });
+      action: { label: 'Vypnúť', run: async () => {
+        if (!tweakStates) tweakStates = await invoke('tweaks_list');
+        const t = tweakStates.find((x) => x.key === 'hibernate_off');
+        const m = modal(`<h3>Vypnúť hibernáciu?</h3><p class="mp">Uvoľní sa ${bytes(facts.hiberfil_bytes)}. Vypne sa tým aj Rýchle spustenie, na NVMe disku to nespoznáš. V Histórii to vrátiš.</p>${facts.has_battery ? `<p class="mnote">${ICON.warn}Máš notebook. Pri vybitej batérii hibernácia zachráni rozrobenú prácu, radšej ju nechaj.</p>` : ''}<div class="mact"><button class="btn" data-close>Zrušiť</button><button class="btn primary" id="hbGo">Vypnúť</button></div>`);
+        $('#hbGo', m).onclick = async () => { closeModal(); await applyTweaks([t], true); runHelper(); };
+      } } });
   }
 
   // 5. RAM pressure
@@ -2926,7 +3096,7 @@ function renderHelper(r) {
   $('#helperBody').dataset.filter = helperFilter;
 }
 $('#helperRefresh').onclick = () => { helperDirty = true; $('#helperBody').innerHTML = ''; runHelper(); };
-views.helper = { enter() { measureInit().then(() => { if (!ms.busy) renderMeasure(); }); if (helperDirty) runHelper(); } };
+views.helper = { enter() { optInit(); measureInit().then(() => { if (!ms.busy) renderMeasure(); }); if (helperDirty) runHelper(); } };
 
 /* ========================================================== HARDWARE + PC CARD */
 let hwLoaded = false, specs = null, hwReport = null;
@@ -3394,11 +3564,3 @@ $('#updateBtn').onclick = () => {
   };
 };
 $('#appVer').onclick = () => checkUpdate(true);
-
-/* ---------------------------------------------------------- start */
-idleStatus();
-setView('helper');
-setIdle();
-setTimeout(checkUpdate, 2500);
-
-tuneInit();

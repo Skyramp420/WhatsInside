@@ -120,6 +120,72 @@ pub fn set_field(_: &str, _: &str, _: &str, _: &str) -> Result<(), String> {
     Err("Len na Windows.".into())
 }
 
+/// A registry value as it is stored: type number and raw bytes.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Raw {
+    pub ty: u32,
+    /// Bytes as hex, so the history file stays plain JSON.
+    pub hex: String,
+}
+
+pub fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(windows)]
+fn root_of(h: Hive) -> winreg::RegKey {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    winreg::RegKey::predef(if h == Hive::Machine { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER })
+}
+
+/// The value as it is right now, or None when it doesn't exist.
+#[cfg(windows)]
+pub fn read_raw(key: &str, name: &str) -> Option<Raw> {
+    use winreg::enums::{KEY_READ, KEY_WOW64_64KEY};
+    let (hive, path) = split_key(key)?;
+    let k = root_of(hive).open_subkey_with_flags(path, KEY_READ | KEY_WOW64_64KEY).ok()?;
+    let v = k.get_raw_value(name).ok()?;
+    Some(Raw { ty: v.vtype as u32, hex: to_hex(&v.bytes) })
+}
+
+/// A text value, or None.
+pub fn read_string(key: &str, name: &str) -> Option<String> {
+    let r = read_raw(key, name)?;
+    let b = hex_bytes(&r.hex)?;
+    let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+    Some(String::from_utf16_lossy(&w))
+}
+
+/// Puts a value back exactly as it was read.
+#[cfg(windows)]
+pub fn write_raw(key: &str, name: &str, raw: &Raw) -> Result<(), String> {
+    use winreg::enums::*;
+    let (hive, path) = split_key(key).ok_or("Neznámy kľúč.")?;
+    let vtype = match raw.ty {
+        0 => REG_NONE,
+        1 => REG_SZ,
+        2 => REG_EXPAND_SZ,
+        3 => REG_BINARY,
+        4 => REG_DWORD,
+        7 => REG_MULTI_SZ,
+        11 => REG_QWORD,
+        _ => return Err("Neznámy typ hodnoty.".into()),
+    };
+    let bytes = hex_bytes(&raw.hex).ok_or("Poškodený záznam v Histórii.")?;
+    let (k, _) = root_of(hive).create_subkey_with_flags(path, KEY_WRITE | KEY_WOW64_64KEY).map_err(|e| e.to_string())?;
+    k.set_raw_value(name, &winreg::RegValue { vtype, bytes: bytes.into() }).map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+pub fn read_raw(_: &str, _: &str) -> Option<Raw> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn write_raw(_: &str, _: &str, _: &Raw) -> Result<(), String> {
+    Err("Len na Windows.".into())
+}
+
 #[cfg(windows)]
 pub fn run(op: &Op) -> Result<(), String> {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_64KEY, KEY_WRITE, REG_BINARY};

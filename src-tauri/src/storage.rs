@@ -2,11 +2,8 @@
 //! people actually want to find in it: biggest files, what belongs to which
 //! game or program, old files, and caches that are safe to clear.
 //!
-//! Read-only. Nothing is deleted from here; the UI can only reveal a path
-//! in File Explorer.
-//!
-//! Not yet: reading the NTFS MFT directly (WizTree speed, needs admin) and
-//! hard-link de-duplication (C:\Windows\WinSxS looks bigger than it is).
+//! The only thing deleted from here is the content of known cache folders
+//! (`clean_contents`). User files go through `files`.
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -433,114 +430,223 @@ pub struct Tree {
 }
 
 pub struct CacheRule {
-    /// Lower-case path fragment; a leading `=` means "folder named exactly".
+    /// Lower-case end of the path, `*` stands for one folder of any name;
+    /// a leading `=` means "folder named exactly".
     matches: &'static [&'static str],
     pub label: &'static str,
     pub hint: &'static str,
     /// How WhatsInside may clean it: "contents" (delete what's inside),
     /// "careful" (same, but say what you lose), "bin" (empty the Recycle
-    /// Bin) or "settings" (only Windows can, e.g. Windows.old).
+    /// Bin) or "windows" (removed by Windows' own Disk Cleanup).
     pub how: &'static str,
+    /// Programs that must not be running while their cache is deleted.
+    pub apps: &'static [&'static str],
+    /// Leave what changed in the last day: installers and renders in
+    /// progress keep their files here without holding them open.
+    pub skip_fresh: bool,
 }
 
 pub const CACHE_RULES: &[CacheRule] = &[
     CacheRule {
         matches: &["=cacheclip"],
         label: "DaVinci Resolve – render cache",
-        hint: "Resolve si ju vytvorí znova. Zmaž ju v Resolve (Playback → Delete Render Cache) alebo keď Resolve nebeží.",
+        hint: "Resolve si ju vytvorí znova. Najprv ho zavri.",
         how: "contents",
+        apps: &["resolve.exe"],
+        skip_fresh: false,
     },
     CacheRule {
         matches: &["=optimizedmedia"],
         label: "DaVinci Resolve – optimalizované médiá",
         hint: "Nie sú to originály, ale ich znovuvytvorenie trvá dlho. Maž len pri projektoch, na ktorých už nerobíš.",
         how: "careful",
+        apps: &["resolve.exe"],
+        skip_fresh: false,
     },
     CacheRule {
         matches: &["=proxymedia"],
         label: "DaVinci Resolve – proxy",
         hint: "Nie sú to originály. Maž len pri projektoch, na ktorých už nerobíš.",
         how: "careful",
+        apps: &["resolve.exe"],
+        skip_fresh: false,
     },
     CacheRule {
         matches: &[r"\adobe\common\media cache files", r"\adobe\common\media cache", r"\adobe\common\peak files"],
         label: "Adobe – media cache (Premiere, After Effects)",
         hint: "Bezpečné zmazať, keď Adobe appky nebežia. Vytvorí sa znova pri otvorení projektu.",
         how: "contents",
+        apps: &["afterfx.exe", "adobe premiere pro.exe", "adobe media encoder.exe", "adobe audition.exe"],
+        skip_fresh: false,
     },
     CacheRule {
         matches: &[r"\after effects disk cache", r"\adobe\after effects\disk cache", r"\aedisk cache"],
         label: "After Effects – disk cache",
         hint: "Bezpečné zmazať (Edit → Purge → All Memory & Disk Cache).",
         how: "contents",
+        apps: &["afterfx.exe"],
+        skip_fresh: false,
     },
     CacheRule {
         matches: &[r"\nvidia\dxcache", r"\nvidia\glcache", r"\nvidia corporation\nv_cache", r"\local\d3dscache", r"\amd\dxcache"],
         label: "Shader cache grafiky",
         hint: "Hry si ju vytvoria znova. Prvé spustenie hry potom môže chvíľu sekať.",
         how: "contents",
+        apps: &[],
+        skip_fresh: false,
     },
     CacheRule {
         matches: &[r"\steamapps\shadercache"],
         label: "Steam – shader cache",
         hint: "Steam si ju stiahne alebo vytvorí znova.",
         how: "contents",
+        apps: &[],
+        skip_fresh: false,
     },
     CacheRule {
         matches: &[r"\steamapps\downloading"],
         label: "Steam – nedokončené sťahovanie",
         hint: "Zvyšky prerušených aktualizácií. Ak nič nesťahuješ, dá sa zmazať (Steam → Nastavenia → Sťahovanie → Vymazať cache).",
         how: "careful",
+        apps: &["steam.exe"],
+        skip_fresh: false,
     },
     CacheRule {
         matches: &[r"\windows\softwaredistribution\download"],
         label: "Stiahnuté aktualizácie Windowsu",
-        hint: "Maž cez Nastavenia → Systém → Úložisko → Dočasné súbory. Windows si ich stiahne znova, ak bude treba.",
+        hint: "Už nainštalované aktualizácie. Windows si ich stiahne znova, ak bude treba.",
         how: "contents",
+        apps: &[],
+        skip_fresh: false,
     },
     CacheRule {
         matches: &[r"\windows.old", r"\$windows.~bt", r"\$windows.~ws"],
         label: "Stará verzia Windowsu",
-        hint: "Zostala po veľkej aktualizácii. Maž cez Nastavenia → Systém → Úložisko → Dočasné súbory → Predchádzajúce inštalácie Windowsu.",
-        how: "settings",
+        hint: "Zostala po veľkej aktualizácii. Odstráni ju Čistenie disku od Windowsu. Potom sa už nedá vrátiť k predchádzajúcej verzii.",
+        how: "windows",
+        apps: &[],
+        skip_fresh: false,
     },
     CacheRule {
         matches: &[r"\windows\minidump", r"\windows\livekernelreports", r"\appdata\local\crashdumps"],
         label: "Výpisy po pádoch",
         hint: "Záznamy po pádoch appiek a systému. Treba ich len pri hľadaní príčiny pádu, inak sa dajú zmazať.",
         how: "careful",
+        apps: &[],
+        skip_fresh: false,
     },
     CacheRule {
         matches: &[r"\appdata\local\temp", r"\windows\temp"],
         label: "Dočasné súbory",
-        hint: "Bezpečné zmazať. Súbory, ktoré sa práve používajú, Windows zmazať nedovolí, a to je v poriadku.",
+        hint: "Bezpečné zmazať. Čo sa práve používa alebo sa zmenilo za posledný deň, preskočím.",
         how: "contents",
+        apps: &[],
+        skip_fresh: true,
     },
     CacheRule {
-        matches: &[r"\google\chrome\user data\default\cache", r"\microsoft\edge\user data\default\cache", r"\bravesoftware\brave-browser\user data\default\cache"],
+        matches: &[
+            r"\google\chrome\user data\*\cache", r"\google\chrome\user data\*\code cache", r"\google\chrome\user data\*\gpucache",
+            r"\microsoft\edge\user data\*\cache", r"\microsoft\edge\user data\*\code cache", r"\microsoft\edge\user data\*\gpucache",
+            r"\brave-browser\user data\*\cache", r"\brave-browser\user data\*\code cache",
+            r"\vivaldi\user data\*\cache", r"\vivaldi\user data\*\code cache",
+            r"\opera software\*\cache", r"\opera software\*\code cache", r"\opera software\*\default\cache",
+            r"\mozilla\firefox\profiles\*\cache2",
+        ],
         label: "Cache prehliadača",
-        hint: "Bezpečné zmazať v nastaveniach prehliadača. Stránky sa načítajú znova.",
+        hint: "Stránky sa načítajú znova. Heslá, záložky ani prihlásenia sa nestratia. Súbory otvoreného prehliadača preskočím.",
         how: "contents",
+        apps: &[],
+        skip_fresh: false,
+    },
+    CacheRule {
+        matches: &[r"\appdata\local\spotify\data", r"\appdata\local\spotify\browser\cache"],
+        label: "Spotify – cache",
+        hint: "Skladby, ktoré si počúval online. Spotify si ich stiahne znova.",
+        how: "contents",
+        apps: &["spotify.exe"],
+        skip_fresh: false,
+    },
+    CacheRule {
+        matches: &[r"\epicgameslauncher\saved\webcache", r"\epicgameslauncher\saved\webcache_4430", r"\epicgameslauncher\saved\webcache_4147", r"\steam\appcache\httpcache", r"\appdata\local\steam\htmlcache"],
+        label: "Spúšťače hier – cache",
+        hint: "Obrázky a stránky obchodov. Hry ani uložené pozície sa toho netýkajú.",
+        how: "contents",
+        apps: &["epicgameslauncher.exe", "steam.exe"],
+        skip_fresh: false,
+    },
+    CacheRule {
+        matches: &[r"\msteams_8wekyb3d8bbwe\localcache\microsoft\msteams\ebwebview\*\cache", r"\appdata\roaming\microsoft\teams\cache", r"\appdata\roaming\slack\cache", r"\appdata\roaming\code\cache", r"\appdata\roaming\code\cacheddata"],
+        label: "Teams, Slack, VS Code – cache",
+        hint: "Appky si ju vytvoria znova.",
+        how: "contents",
+        apps: &["ms-teams.exe", "teams.exe", "slack.exe", "code.exe"],
+        skip_fresh: false,
+    },
+    CacheRule {
+        matches: &[r"\appdata\local\npm-cache", r"\appdata\local\pip\cache", r"\appdata\local\yarn\cache", r"\appdata\local\pnpm-cache", r"\.gradle\caches", r"\.cargo\registry\cache", r"\.nuget\packages"],
+        label: "Vývojárske nástroje – cache (npm, pip, Gradle…)",
+        hint: "Stiahnuté balíky. Pri ďalšom zostavení projektu sa stiahnu znova, potrebuješ na to internet.",
+        how: "careful",
+        apps: &[],
+        skip_fresh: false,
+    },
+    CacheRule {
+        matches: &[r"c:\nvidia\displaydriver", r"c:\amd", r"\programdata\nvidia corporation\downloader", r"\programdata\nvidia corporation\nvidia app\updateframework\ota-artifacts"],
+        label: "Staré inštalačky ovládačov grafiky",
+        hint: "Rozbalené inštalátory ovládačov, ktoré už máš nainštalované.",
+        how: "contents",
+        apps: &[],
+        skip_fresh: true,
+    },
+    CacheRule {
+        matches: &[r"\microsoft\windows\deliveryoptimization\cache", r"\windows\softwaredistribution\deliveryoptimization"],
+        label: "Optimalizácia doručovania",
+        hint: "Kúsky aktualizácií, ktoré Windows drží, aby ich mohol poslať iným PC.",
+        how: "contents",
+        apps: &[],
+        skip_fresh: false,
+    },
+    CacheRule {
+        matches: &[r"\microsoft\windows\wer\reportarchive", r"\microsoft\windows\wer\reportqueue"],
+        label: "Hlásenia o chybách",
+        hint: "Hlásenia o pádoch pripravené pre Microsoft. Záložka Stabilita ich nepotrebuje.",
+        how: "contents",
+        apps: &[],
+        skip_fresh: false,
     },
     CacheRule {
         matches: &[r"\discord\cache", r"\discord\code cache"],
         label: "Discord – cache",
         hint: "Bezpečné zmazať, keď Discord nebeží.",
         how: "contents",
+        apps: &["discord.exe"],
+        skip_fresh: false,
     },
     CacheRule {
         matches: &[r"\$recycle.bin"],
         label: "Kôš",
         hint: "Súbory, ktoré si už zmazal. Vysypaj Kôš.",
         how: "bin",
+        apps: &[],
+        skip_fresh: false,
     },
 ];
+
+/// `path` ends with the folders of `pattern`; `*` matches one of any name.
+fn ends_like(path: &str, pattern: &str) -> bool {
+    if !pattern.contains('*') {
+        // A pattern with a drive letter is a whole path, others start at a folder.
+        return if pattern.as_bytes().get(1) == Some(&b':') { path == pattern } else { path.ends_with(pattern) };
+    }
+    let (mut p, mut q) = (path.rsplit('\\'), pattern.trim_start_matches('\\').rsplit('\\'));
+    q.all(|want| p.next().is_some_and(|have| !have.is_empty() && (want == "*" || want == have)))
+}
 
 fn match_cache(lower_path: &str, lower_name: &str) -> Option<&'static CacheRule> {
     CACHE_RULES.iter().find(|r| {
         r.matches.iter().any(|m| match m.strip_prefix('=') {
             Some(exact) => lower_name == exact,
-            None => lower_path.ends_with(m),
+            None => ends_like(lower_path, m),
         })
     })
 }
@@ -554,7 +660,11 @@ pub fn clean_rule(path: &str) -> Option<&'static CacheRule> {
     }
     let lower = path.trim_end_matches(['\\', '/']).to_lowercase().replace('/', "\\");
     let name = p.file_name()?.to_string_lossy().to_lowercase();
-    match_cache(&lower, &name)
+    match_cache(&lower, &name).or_else(|| {
+        // Some people move the user's Temp to another drive.
+        let moved = matches!(name.as_str(), "temp" | "tmp") && std::env::var("TEMP").is_ok_and(|t| t.trim_end_matches('\\').to_lowercase() == lower);
+        moved.then(|| CACHE_RULES.iter().find(|r| r.label == "Dočasné súbory")).flatten()
+    })
 }
 
 /// Size of a folder, following no links.
@@ -569,6 +679,16 @@ pub fn folder_size(p: &Path) -> u64 {
         .sum()
 }
 
+/// Anything inside changed within the last day.
+fn is_fresh(p: &Path, now: SystemTime, depth: u32) -> bool {
+    let recent = |m: &std::fs::Metadata| m.modified().ok().is_some_and(|t| now.duration_since(t).map_or(true, |d| d.as_secs() < 86_400));
+    let Ok(m) = std::fs::symlink_metadata(p) else { return false };
+    if m.is_dir() {
+        return depth < 8 && std::fs::read_dir(p).is_ok_and(|rd| rd.flatten().any(|e| is_fresh(&e.path(), now, depth + 1)));
+    }
+    recent(&m)
+}
+
 /// Deletes what's inside a known cache folder (the folder itself stays).
 /// Files in use are skipped. Returns the bytes freed.
 pub fn clean_contents(path: &str) -> Result<u64, String> {
@@ -576,11 +696,18 @@ pub fn clean_contents(path: &str) -> Result<u64, String> {
     if rule.how != "contents" && rule.how != "careful" {
         return Err("Toto vie bezpečne vyčistiť len Windows.".into());
     }
+    if let Some(app) = crate::procs::running(rule.apps) {
+        return Err(format!("Najprv zavri {app}, práve túto cache používa."));
+    }
+    let now = SystemTime::now();
     let p = Path::new(path);
     let before = folder_size(p);
     let rd = std::fs::read_dir(p).map_err(|e| e.to_string())?;
     for e in rd.flatten() {
         let ep = e.path();
+        if rule.skip_fresh && is_fresh(&ep, now, 0) {
+            continue;
+        }
         let _ = match e.file_type() {
             Ok(t) if t.is_dir() && !t.is_symlink() => std::fs::remove_dir_all(&ep),
             _ => std::fs::remove_file(&ep),
@@ -711,6 +838,11 @@ impl Tree {
         Some(cur)
     }
 
+    /// Size of a file or folder in the scan.
+    pub fn size_of(&self, path: &str) -> u64 {
+        self.find(path).map(|id| self.nodes[id as usize].size).unwrap_or(0)
+    }
+
     /// After cleaning: `freed` bytes are gone from `path` (and all folders
     /// above it). `gone` = the whole item went to the Recycle Bin.
     pub fn shrink(&mut self, path: &str, freed: u64, gone: bool) {
@@ -732,9 +864,30 @@ impl Tree {
         }
         self.caches.retain(|c| c.size > 0);
         if gone {
-            self.top_files.retain(|f| norm(&f.path) != lower);
-            self.old_files.retain(|f| norm(&f.path) != lower);
+            let below = format!("{lower}\\");
+            let gone = |p: &str| norm(p) == lower || norm(p).starts_with(&below);
+            self.top_files.retain(|f| !gone(&f.path));
+            self.old_files.retain(|f| !gone(&f.path));
+            self.caches.retain(|c| !gone(&c.path));
         }
+    }
+
+    /// Files over 1 MB that could have an identical copy somewhere.
+    pub fn duplicate_candidates(&self) -> Vec<crate::files::Candidate> {
+        let mut sizes: HashMap<u64, u32> = HashMap::new();
+        for n in &self.nodes {
+            if n.kind == Kind::File {
+                *sizes.entry(n.size).or_default() += 1;
+            }
+        }
+        (0..self.nodes.len() as u32)
+            .filter(|&i| {
+                let n = &self.nodes[i as usize];
+                n.kind == Kind::File && sizes[&n.size] > 1
+            })
+            .map(|i| crate::files::Candidate { path: self.path_of(i), size: self.nodes[i as usize].size, age_days: self.age(self.nodes[i as usize].mtime) })
+            .filter(|c| crate::files::worth_comparing(&c.path.to_lowercase()))
+            .collect()
     }
 
     pub fn contains_path(&self, path: &str) -> bool {
@@ -1337,9 +1490,33 @@ pub struct QuickHit {
     pub label: &'static str,
     pub hint: &'static str,
     pub how: &'static str,
+    /// The first folder, for display.
     pub path: String,
+    /// All folders behind this entry (user and system Temp, every browser
+    /// profile…). Cleaning has to go through each of them.
+    pub paths: Vec<Spot>,
     pub size: u64,
     pub files: u64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Spot {
+    pub path: String,
+    pub size: u64,
+}
+
+/// Folders matching a path where `*` stands for one folder of any name.
+pub fn expand(pattern: &str) -> Vec<String> {
+    match pattern.split_once(r"\*\") {
+        None => vec![pattern.to_string()],
+        Some((base, rest)) => std::fs::read_dir(base)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .flat_map(|e| expand(&format!(r"{base}\{}\{rest}", e.file_name().to_string_lossy())))
+            .collect(),
+    }
 }
 
 /// Sizes a short list of known cache folders (and old installers in
@@ -1351,7 +1528,7 @@ pub fn quick_check(
 ) -> (Vec<QuickHit>, Vec<OldFile>) {
     let mut hits: Vec<QuickHit> = paths
         .par_iter()
-        .filter(|(p, _)| Path::new(p).is_dir())
+        .filter(|(p, r)| Path::new(p).is_dir() && (r.how == "windows" || clean_rule(p).is_some()))
         .map(|(p, rule)| {
             let ctx = Ctx::new(
                 Arc::new(Progress::default()),
@@ -1363,6 +1540,7 @@ pub fn quick_check(
                 hint: rule.hint,
                 how: rule.how,
                 path: p.clone(),
+                paths: vec![Spot { path: p.clone(), size: d.size }],
                 size: d.size,
                 files: d.files,
             }
@@ -1377,6 +1555,7 @@ pub fn quick_check(
             Some(m) if m.label == h.label => {
                 m.size += h.size;
                 m.files += h.files;
+                m.paths.extend(h.paths);
             }
             _ => merged.push(h),
         }
@@ -1465,26 +1644,42 @@ pub fn quick_check_paths() -> Vec<(String, &'static CacheRule)> {
         "Výpisy po pádoch",
     );
     add(Some(format!(r"{win}\Minidump")), "Výpisy po pádoch");
-    add(
-        Some(format!(r"{win}\LiveKernelReports")),
-        "Výpisy po pádoch",
-    );
-    add(
-        Some(format!(r"{sysdrive}\Windows.old")),
-        "Stará verzia Windowsu",
-    );
-    add(
-        env("APPDATA").map(|a| format!(r"{a}\discord\Cache")),
-        "Discord – cache",
-    );
-    add(
-        env("LOCALAPPDATA").map(|l| format!(r"{l}\Google\Chrome\User Data\Default\Cache")),
+    add(Some(format!(r"{win}\LiveKernelReports")), "Výpisy po pádoch");
+    add(Some(format!(r"{sysdrive}\Windows.old")), "Stará verzia Windowsu");
+    add(Some(format!(r"{sysdrive}\NVIDIA\DisplayDriver")), "Staré inštalačky ovládačov grafiky");
+    add(Some(format!(r"{sysdrive}\AMD")), "Staré inštalačky ovládačov grafiky");
+    add(Some(format!(r"{win}\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache")), "Optimalizácia doručovania");
+    let mut each = |base: Option<String>, rels: &[&str], label: &str| {
+        for rel in rels {
+            for p in base.iter().flat_map(|b| expand(&format!(r"{b}\{rel}"))) {
+                add(Some(p), label);
+            }
+        }
+    };
+    each(env("ProgramData"), &[r"NVIDIA Corporation\Downloader"], "Staré inštalačky ovládačov grafiky");
+    each(env("ProgramData"), &[r"Microsoft\Windows\WER\ReportArchive", r"Microsoft\Windows\WER\ReportQueue"], "Hlásenia o chybách");
+    each(env("APPDATA"), &[r"discord\Cache", r"discord\Code Cache"], "Discord – cache");
+    each(env("APPDATA"), &[r"Slack\Cache", r"Code\Cache", r"Code\CachedData"], "Teams, Slack, VS Code – cache");
+    each(
+        env("LOCALAPPDATA"),
+        &[
+            r"Google\Chrome\User Data\*\Cache",
+            r"Google\Chrome\User Data\*\Code Cache",
+            r"Microsoft\Edge\User Data\*\Cache",
+            r"Microsoft\Edge\User Data\*\Code Cache",
+            r"BraveSoftware\Brave-Browser\User Data\*\Cache",
+            r"BraveSoftware\Brave-Browser\User Data\*\Code Cache",
+            r"Vivaldi\User Data\*\Cache",
+            r"Opera Software\*\Cache",
+            r"Opera Software\*\Default\Cache",
+            r"Mozilla\Firefox\Profiles\*\cache2",
+        ],
         "Cache prehliadača",
     );
-    add(
-        env("LOCALAPPDATA").map(|l| format!(r"{l}\Microsoft\Edge\User Data\Default\Cache")),
-        "Cache prehliadača",
-    );
+    each(env("LOCALAPPDATA"), &[r"Spotify\Data", r"Spotify\Browser\Cache"], "Spotify – cache");
+    each(env("LOCALAPPDATA"), &[r"EpicGamesLauncher\Saved\webcache_4430", r"EpicGamesLauncher\Saved\webcache", r"Steam\htmlcache"], "Spúšťače hier – cache");
+    each(env("LOCALAPPDATA"), &["npm-cache", r"pip\Cache", r"Yarn\Cache"], "Vývojárske nástroje – cache (npm, pip, Gradle…)");
+    each(env("USERPROFILE"), &[r".gradle\caches", r".cargo\registry\cache", r".nuget\packages"], "Vývojárske nástroje – cache (npm, pip, Gradle…)");
     out
 }
 
@@ -1682,6 +1877,12 @@ mod tests {
         assert!(clean_rule(&other.to_string_lossy()).is_none());
         assert!(clean_contents(&other.to_string_lossy()).is_err());
         assert!(clean_contents("Temp").is_err()); // relative paths never
+        // Fresh files may belong to a running installer: they stay for a day.
+        assert_eq!(clean_contents(&cache.to_string_lossy()).unwrap(), 0);
+        let old = SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+        for f in ["a.tmp", "sub/b.tmp"] {
+            fs::File::options().write(true).open(cache.join(f)).unwrap().set_modified(old).unwrap();
+        }
         assert_eq!(clean_contents(&cache.to_string_lossy()).unwrap(), 1500);
         assert!(cache.is_dir() && fs::read_dir(&cache).unwrap().next().is_none());
         assert!(other.join("thesis.docx").exists());
@@ -1699,6 +1900,26 @@ mod tests {
         assert_eq!(t.nodes[0].size, before - (2 << 20));
         assert!(t.caches.is_empty());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cache_patterns() {
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let l = |p: &str| clean_rule(&format!("{root}{p}").replace('\\', "/")).map(|r| r.label);
+        assert_eq!(l(r"Users\a\AppData\Local\Google\Chrome\User Data\Profile 2\Cache"), Some("Cache prehliadača"));
+        assert_eq!(l(r"Users\a\AppData\Local\Mozilla\Firefox\Profiles\x1.default\cache2"), Some("Cache prehliadača"));
+        // One folder of any name, not two and not none.
+        assert_eq!(l(r"Users\a\AppData\Local\Google\Chrome\User Data\Default\Sync\Cache"), None);
+        assert_eq!(l(r"Users\a\AppData\Local\Google\Chrome\User Data\Default"), None);
+        assert!(ends_like(r"c:\amd", r"c:\amd") && !ends_like(r"d:\x\c:\amd", r"c:\amd"));
+        for r in CACHE_RULES {
+            assert!(["contents", "careful", "bin", "windows"].contains(&r.how), "{}", r.label);
+            assert!(r.matches.iter().all(|m| m.to_lowercase() == *m), "{}", r.label);
+        }
+        // Every label the quick check asks for exists (it would panic otherwise).
+        quick_check_paths();
+        let base = std::env::temp_dir();
+        assert_eq!(expand(&base.to_string_lossy()), [base.to_string_lossy()]);
     }
 
     #[test]
@@ -1795,23 +2016,26 @@ mod tests {
     fn quick_check_sizes_folders() {
         let base = std::env::temp_dir().join(format!("wi-qc-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join("tmp1")).unwrap();
-        fs::create_dir_all(base.join("tmp2")).unwrap();
-        fs::write(base.join("tmp1/a"), vec![0u8; 1000]).unwrap();
-        fs::write(base.join("tmp2/b"), vec![0u8; 500]).unwrap();
+        fs::create_dir_all(base.join("AppData/Local/Temp")).unwrap();
+        fs::create_dir_all(base.join("Windows/Temp")).unwrap();
+        fs::write(base.join("AppData/Local/Temp/a"), vec![0u8; 1000]).unwrap();
+        fs::write(base.join("Windows/Temp/b"), vec![0u8; 500]).unwrap();
         let rule = CACHE_RULES
             .iter()
             .find(|r| r.label == "Dočasné súbory")
             .unwrap();
         let paths = vec![
-            (base.join("tmp1").to_string_lossy().into_owned(), rule),
-            (base.join("tmp2").to_string_lossy().into_owned(), rule),
+            (base.join("AppData").join("Local").join("Temp").to_string_lossy().into_owned(), rule),
+            (base.join("Windows").join("Temp").to_string_lossy().into_owned(), rule),
             (base.join("missing").to_string_lossy().into_owned(), rule),
         ];
         let (hits, inst) = quick_check(&paths, Some(base.clone()));
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].size, 1500);
         assert_eq!(hits[0].files, 2);
+        // Every folder is listed, so cleaning frees what the total promises.
+        assert_eq!(hits[0].paths.iter().map(|p| p.size).sum::<u64>(), hits[0].size);
+        assert_eq!(hits[0].paths.len(), 2);
         assert!(inst.is_empty());
         let _ = fs::remove_dir_all(&base);
     }

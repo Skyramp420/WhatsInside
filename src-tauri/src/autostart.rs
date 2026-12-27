@@ -96,6 +96,11 @@ pub fn list(changed_services: &HashSet<String>) -> Vec<Item> {
     items.extend(platform::winlogon());
     items.extend(platform::tasks());
     items.extend(platform::services(changed_services));
+    for i in &mut items {
+        if i.advice.is_none() && i.app.is_some_and(catalog::startup_matters) {
+            i.advice = Some(Advice::Maybe);
+        }
+    }
     let rank = |v: Verdict| match v {
         Verdict::Rgb => 0,
         Verdict::Optional => 1,

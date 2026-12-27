@@ -178,6 +178,8 @@ pub fn list() -> Vec<Game> {
     out
 }
 
+pub use platform::steam_root;
+
 #[derive(Serialize, Clone, Debug)]
 pub struct ShaderCache {
     pub label: &'static str,

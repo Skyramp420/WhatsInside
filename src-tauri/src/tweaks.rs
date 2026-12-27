@@ -27,6 +27,8 @@ pub enum Op {
     Reg(RegOp),
     /// Active power plan: High performance when on, Balanced when off.
     PowerPlan,
+    /// Hibernation (and its multi-GB file) off when on.
+    HibernateOff,
     /// One `field=value;` inside a settings string that holds several.
     Field { key: &'static str, name: &'static str, field: &'static str, on: &'static str, off: &'static str },
 }
@@ -530,7 +532,90 @@ pub const TWEAKS: &[Tweak] = &[
         only_if_exists: false,
         ops: &[reg(r"HKCU\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy", "01", "REG_DWORD", Some("1"), Some("0"))],
     },
+    Tweak {
+        key: "hibernate_off",
+        icon: "power",
+        title: "Vypnúť hibernáciu",
+        about: "Uvoľní súbor hiberfil.sys, ktorý má niekoľko GB až desiatky GB. Bežné uspanie funguje ďalej. Vypne aj Rýchle spustenie. Na notebooku si nechaj zapnutú, pri vybitej batérii zachráni rozrobenú prácu.",
+        effect: "big",
+        category: "w_features",
+        admin: true,
+        restart: "",
+        only_if_exists: false,
+        ops: &[Op::HibernateOff],
+    },
 ];
+
+/// What a tweak's setting looked like before we changed it, one entry per
+/// op and in the same order. Undo puts exactly this back, so it only ever
+/// touches the tweak's own values.
+#[derive(Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct Prev {
+    /// Registry value; `None` = it didn't exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<crate::regw::Raw>,
+    /// Settings-string field, power plan GUID or "1"/"0" for hibernation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+pub fn capture(t: &Tweak) -> Vec<Prev> {
+    let facts = t.ops.iter().any(|o| matches!(o, Op::PowerPlan | Op::HibernateOff)).then(crate::system::facts);
+    t.ops
+        .iter()
+        .map(|op| match op {
+            Op::Reg(r) => Prev { raw: crate::regw::read_raw(r.key, r.name), text: None },
+            Op::Field { key, name, field, .. } => Prev {
+                raw: None,
+                text: crate::regw::read_string(key, name).and_then(|s| crate::regw::field_value(&s, field).map(String::from)),
+            },
+            Op::PowerPlan => Prev { raw: None, text: facts.as_ref().and_then(|f| f.power_guid.clone()) },
+            Op::HibernateOff => Prev { raw: None, text: facts.as_ref().and_then(|f| f.hibernation).map(|h| if h { "1" } else { "0" }.into()) },
+        })
+        .collect()
+}
+
+pub enum Step {
+    Write { key: &'static str, name: &'static str, raw: crate::regw::Raw },
+    Run(Cmd),
+}
+
+fn guid(s: &str) -> bool {
+    s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// Steps that bring a tweak back to `prev`.
+pub fn revert_steps(t: &Tweak, prev: &[Prev]) -> Vec<Step> {
+    let off = commands(t, false);
+    t.ops
+        .iter()
+        .zip(prev)
+        .zip(off)
+        .map(|((op, p), off)| match op {
+            Op::Reg(r) => match &p.raw {
+                Some(raw) => Step::Write { key: r.key, name: r.name, raw: raw.clone() },
+                None => Step::Run(match r.delete_key {
+                    Some(_) => off,
+                    None => Cmd { exe: "reg", args: vec!["delete".into(), r.key.into(), "/v".into(), r.name.into(), "/f".into()], ignore_err: true },
+                }),
+            },
+            Op::Field { key, name, field, off: d, .. } => Step::Run(Cmd {
+                exe: "regfield",
+                args: vec![(*key).into(), (*name).into(), (*field).into(), p.text.clone().filter(|x| x == "0" || x == "1").unwrap_or_else(|| (*d).into())],
+                ignore_err: false,
+            }),
+            Op::PowerPlan => Step::Run(match p.text.as_deref().filter(|g| guid(g)) {
+                Some(g) => Cmd { exe: "powercfg", args: vec!["/setactive".into(), g.into()], ignore_err: false },
+                None => off,
+            }),
+            Op::HibernateOff => Step::Run(hibernate(p.text.as_deref() != Some("0"))),
+        })
+        .collect()
+}
+
+fn hibernate(on: bool) -> Cmd {
+    Cmd { exe: "powercfg", args: vec!["/hibernate".into(), if on { "on" } else { "off" }.into()], ignore_err: false }
+}
 
 pub fn find(key: &str) -> Option<&'static Tweak> {
     TWEAKS.iter().find(|t| t.key == key)
@@ -574,6 +659,7 @@ pub fn commands(t: &Tweak, enable: bool) -> Vec<Cmd> {
                 args: vec![(*key).into(), (*name).into(), (*field).into(), if enable { *on } else { *off }.into()],
                 ignore_err: false,
             },
+            Op::HibernateOff => hibernate(!enable),
             Op::PowerPlan => Cmd {
                 exe: "powercfg",
                 args: vec![
@@ -609,8 +695,9 @@ pub struct State {
     pub available: bool,
 }
 
-/// `read(key, name)` returns the current value or None; `power` the active plan GUID.
-pub fn states(read: impl Fn(&str, &str) -> Option<String>, power: Option<String>) -> Vec<State> {
+/// `read(key, name)` returns the current value or None; `power` the active
+/// plan GUID, `hib` whether hibernation is on.
+pub fn states(read: impl Fn(&str, &str) -> Option<String>, power: Option<String>, hib: Option<bool>) -> Vec<State> {
     TWEAKS
         .iter()
         .map(|t| {
@@ -634,6 +721,10 @@ pub fn states(read: impl Fn(&str, &str) -> Option<String>, power: Option<String>
                     Op::Field { key, name, field, on: want, .. } => {
                         let raw = read(key, name).unwrap_or_default();
                         on &= crate::regw::field_value(&raw, field) == Some(*want);
+                    }
+                    Op::HibernateOff => {
+                        available = hib.is_some();
+                        on &= hib == Some(false);
                     }
                     Op::PowerPlan => {
                         let p = power.clone().unwrap_or_default();
@@ -681,12 +772,13 @@ pub fn list() -> Vec<State> {
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v)
     };
-    states(read, crate::system::facts().power_guid)
+    let f = crate::system::facts();
+    states(read, f.power_guid, f.hibernation)
 }
 
 #[cfg(not(windows))]
 pub fn list() -> Vec<State> {
-    states(|_, _| None, None)
+    states(|_, _| None, None, None)
 }
 
 #[cfg(test)]
@@ -719,11 +811,41 @@ mod tests {
         assert_eq!(on[0].args.last().unwrap(), "/f");
         let off = commands(t, false);
         assert_eq!(off[0].args, vec!["delete", r"HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}", "/f"]);
-        let s = states(|k, n| (k.ends_with("InprocServer32") && n.is_empty()).then(String::new), None);
+        let s = states(|k, n| (k.ends_with("InprocServer32") && n.is_empty()).then(String::new), None, None);
         assert!(s.iter().find(|x| x.key == "classic_menu").unwrap().on);
         assert!(TWEAKS.iter().all(|t| !t.icon.is_empty()));
         let keys: std::collections::HashSet<_> = TWEAKS.iter().map(|t| t.key).collect();
         assert_eq!(keys.len(), TWEAKS.len(), "duplicate tweak keys");
+    }
+
+    #[test]
+    fn undo_restores_what_was_there() {
+        // A custom value goes back as it was, not to the Windows default.
+        let t = find("menu_delay").unwrap();
+        let raw = crate::regw::Raw { ty: 1, hex: "320030003000".into() };
+        match &revert_steps(t, &[Prev { raw: Some(raw.clone()), text: None }])[0] {
+            Step::Write { name, raw: r, .. } => assert_eq!((*name, r), ("MenuShowDelay", &raw)),
+            _ => panic!(),
+        }
+        // A value that didn't exist is deleted again.
+        match &revert_steps(t, &[Prev::default()])[0] {
+            Step::Run(c) => assert_eq!(c.args[0], "delete"),
+            _ => panic!(),
+        }
+        // The previous power plan comes back; junk in the log doesn't reach powercfg.
+        let p = find("power_plan").unwrap();
+        let g = "11111111-2222-3333-4444-555555555555";
+        for (text, want) in [(g, g), ("x & calc", crate::system::BALANCED)] {
+            match &revert_steps(p, &[Prev { raw: None, text: Some(text.into()) }])[0] {
+                Step::Run(c) => assert_eq!(c.args[1], want),
+                _ => panic!(),
+            }
+        }
+        // Classic menu: its marker key goes away completely.
+        match &revert_steps(find("classic_menu").unwrap(), &[Prev::default()])[0] {
+            Step::Run(c) => assert!(c.args.len() == 3 && c.args[1].ends_with("bae2a2}")),
+            _ => panic!(),
+        }
     }
 
     #[test]
@@ -744,7 +866,7 @@ mod tests {
         vals.insert((r"HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled"), "0x0");
         vals.insert((r"HKCU\Control Panel\Desktop", "MenuShowDelay"), "400");
         let read = |k: &str, n: &str| vals.iter().find(|((a, b), _)| *a == k && *b == n).map(|(_, v)| v.to_string());
-        let s = states(read, Some(crate::system::HIGH_PERF.into()));
+        let s = states(read, Some(crate::system::HIGH_PERF.into()), Some(true));
         let get = |k: &str| s.iter().find(|x| x.key == k).unwrap();
         assert!(get("game_dvr").on);
         assert!(!get("menu_delay").on);
@@ -752,6 +874,7 @@ mod tests {
         assert!(!get("startup_delay").on);
         assert!(!get("hags").available);
         assert!(!get("windowed_opt").on);
+        assert!(get("hibernate_off").available && !get("hibernate_off").on);
         // Absent value: Windows treats game mode as on.
         assert!(get("game_mode").on);
     }

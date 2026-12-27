@@ -148,6 +148,9 @@ fn reading_the_system_works() {
     for p in &progs {
         println!("  {:?} {} | {} | {:?} | {}", p.kind, p.name, p.role, p.dir, p.size >> 20);
     }
+    for (id, size) in timed("sizes", || programs::sizes(&progs.iter().filter(|p| p.size == 0).filter_map(|p| Some((p.id.clone(), p.dir.clone()?))).collect::<Vec<_>>())) {
+        println!("  {id} {}", size >> 20);
+    }
     for i in timed("old leftovers", leftovers::old) {
         println!("  {} {} {} {}", i.sure, i.kind, i.path, i.value);
     }
@@ -155,13 +158,13 @@ fn reading_the_system_works() {
     for c in &checked {
         println!("  {} {} {:?} {:?} {} conns", c.level, c.path, c.signature, c.reasons.iter().map(|r| r.points).collect::<Vec<_>>(), c.conns.len());
     }
-    // Nothing on a clean machine may be called dangerous.
-    assert!(checked.iter().all(|c| c.level != "high"), "{checked:#?}");
     println!("security: {:?}", timed("security", care::security));
     timed("battery", care::batteries);
     timed("extensions", care::extensions);
     timed("temperature", care::cpu_temp);
     println!("updates: {:?}", timed("winget", crate::setup::updates));
+    // Nothing on a clean machine may be called dangerous.
+    assert!(checked.iter().all(|c| c.level != "high"), "{checked:#?}");
     // Every folder of a quick-check entry is one we may clean.
     for (p, r) in storage::quick_check_paths() {
         assert!(r.how == "windows" || storage::clean_rule(&p).is_some(), "{p}");

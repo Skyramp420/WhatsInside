@@ -1035,3 +1035,7 @@ body.idle .opt-art svg{animation-play-state:paused}
 .tempv b{font:680 24px var(--display)}
 .arow.withicon .ricon.s-off svg{stroke:var(--muted)}
 @media (max-width:1020px){#optBox .mtiles{grid-template-columns:repeat(2,minmax(0,1fr))}.pgrow{grid-template-columns:18px 30px minmax(0,1fr) 100px 70px auto}.pgrow .un{padding:4px 7px}.opt{grid-template-columns:44px minmax(0,1fr)}.opt-art{width:44px;height:44px;border-radius:14px}.opt-go{grid-column:1/3;flex-direction:row}.opt-go .big{flex:1}}
+.mnote>svg:not(.shield){width:16px;height:16px;flex:none;stroke:var(--amber);stroke-width:1.7;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.lrow .ic.game{padding:0}
+.sdone .mact{display:flex;justify-content:flex-end;gap:8px}
+.ctx p{margin:4px 9px 6px;font-size:12px;color:var(--muted);max-width:220px}

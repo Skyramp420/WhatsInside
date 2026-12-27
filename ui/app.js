@@ -202,6 +202,7 @@ function setStatus(title, text, dot = 'mint', progress = null) {
 }
 const idleStatus = () => (typeof tn !== 'undefined' && tn.sess
   ? setStatus('Strážim ladenie', 'Kým testuješ krok, ostávam v lište pri hodinách a sledujem chyby hardvéru. Inak nebeží nič.', 'amber')
+  : typeof sf !== 'undefined' && sf.guard.on ? setStatus('Strážim procesy', 'Aj po zavretí okna ostanem v lište a ozvem sa len pri niečom rizikovom.')
   : setStatus('Pripravený', 'Nič nemením bez opýtania a všetko sa dá vrátiť. Keď ma zavrieš, nebeží nič.'));
 
 /* ---------------------------------------------------------- navigation */
@@ -652,7 +653,9 @@ function splitPath(p) {
   return [p.slice(cut + 1), p.slice(0, cut)];
 }
 
-const pickBox = (path, size) => `<input type="checkbox" class="pick" data-size="${size}" ${st.sel.has(path) ? 'checked' : ''} title="Vybrať">`;
+/** Things the backend refuses to delete as a whole; no point in offering them. */
+const isCore = (p) => /^[a-z]:\\(windows(\.old)?|program files( \(x86\))?|programdata|recovery|boot|efi|\$[^\\]*|system volume information)(\\|$)/i.test(p) || /^[a-z]:\\(users|documents and settings)(\\[^\\]+(\\appdata(\\[^\\]+)?)?)?$/i.test(p) || /^[a-z]:\\(pagefile|hiberfil|swapfile)\.sys$/i.test(p);
+const pickBox = (path, size) => isCore(path) ? '<span class="pick0"></span>' : `<input type="checkbox" class="pick" data-size="${size}" ${st.sel.has(path) ? 'checked' : ''} title="Vybrať">`;
 function fileRow(path, size, max, i, extra = '') {
   const [name, dir] = splitPath(path);
   const hint = SYSFILES[name.toLowerCase()];
@@ -660,7 +663,7 @@ function fileRow(path, size, max, i, extra = '') {
     <span class="nm">${esc(name)} <span class="dim">${esc(hint || dir)}</span></span>
     <div class="bar"><i style="width:${((size / max) * 100).toFixed(1)}%;background:var(--blue)"></i></div>
     <span class="sz num">${bytes(size)}</span><span class="pct">${extra}</span>
-    <span class="racts"><button class="btn icon ghost trash" title="Presunúť do Koša">${ICON.trash}</button><button class="btn icon ghost rev" title="Ukázať v Prieskumníkovi">${ICON.reveal}</button></span></div>`;
+    <span class="racts">${isCore(path) ? '' : `<button class="btn icon ghost trash" title="Presunúť do Koša">${ICON.trash}</button>`}<button class="btn icon ghost rev" title="Ukázať v Prieskumníkovi">${ICON.reveal}</button></span></div>`;
 }
 
 function bindTrash(box) {
@@ -726,9 +729,9 @@ function itemMenu(e, it) {
   el.innerHTML = `<b>${esc(it.name)}</b>
     ${it.id != null ? `<button data-c="open">${ICON.dir}Otvoriť tu</button>` : ''}
     <button data-c="rev">${ICON.reveal}Ukázať v Prieskumníkovi</button>
-    <button data-c="pick">${ICON.check}${picked ? 'Zrušiť výber' : 'Pridať do výberu'}</button>
+    ${isCore(it.path) ? `<p>${/program/i.test(it.path) ? 'Patrí programom. Odinštaluješ ich v Programoch.' : 'Základný priečinok Windowsu, celý ho nemažem.'}</p>` : `<button data-c="pick">${ICON.check}${picked ? 'Zrušiť výber' : 'Pridať do výberu'}</button>
     <button data-c="move">${ICON.dir}Presunúť…</button>
-    <button data-c="trash" class="dng">${ICON.trash}Do Koša</button>`;
+    <button data-c="trash" class="dng">${ICON.trash}Do Koša</button>`}`;
   document.body.appendChild(el);
   const r = el.getBoundingClientRect();
   el.style.left = `${Math.min(e.clientX, innerWidth - r.width - 8)}px`;
@@ -861,7 +864,7 @@ function renderList(animate = false) {
       const canReveal = c.kind === 'dir' || c.kind === 'file';
       const extra = c.kind === 'dir' ? `<small>${sk(c.files)} ${plural(c.files, 'súbor', 'súbory', 'súborov')}</small>` : '';
       const tag = c.tag && c.tag.kind !== 'app_data' && !(c.tag.kind === 'system' && l.node.id !== 0) ? tagPill(c.tag) : '';
-      return `<div class="lrow ${c.kind === 'dir' && c.id != null ? 'click' : ''}${land(i)}" data-id="${c.id ?? ''}" data-kind="${c.kind}" data-name="${esc(c.name)}" ${canReveal ? `data-path="${esc(`${l.path.replace(/\\$/, '')}\\${c.name}`)}"` : ''}>
+      return `<div class="lrow ${c.kind === 'dir' && c.id != null ? 'click' : ''}${land(i)}" data-id="${c.id ?? ''}" data-kind="${c.kind}" data-name="${esc(c.name)}" data-size="${c.size}" ${canReveal ? `data-path="${esc(`${l.path.replace(/\\$/, '')}\\${c.name}`)}"` : ''}>
         ${canReveal ? pickBox(`${l.path.replace(/\\$/, '')}\\${c.name}`, c.size) : '<span></span>'}<span class="ic ${c.kind === 'dir' ? 'dir' : ''}">${ICON[c.kind] || ICON.file}</span>
         <span class="nm">${esc(c.name)}${tag}${extra}</span>
         <div class="bar"><i style="width:${(share * 100).toFixed(1)}%;background:${c.kind === 'dir' ? 'var(--accent)' : 'var(--faint)'}"></i></div>
@@ -870,7 +873,7 @@ function renderList(animate = false) {
     }).join('');
     bindPicks(box);
     $$('.lrow', box).forEach((r) => {
-      if (r.dataset.path) r.oncontextmenu = (e) => { e.preventDefault(); itemMenu(e, { path: r.dataset.path, name: r.dataset.name, size: +$('.pick', r).dataset.size, id: r.dataset.kind === 'dir' ? +r.dataset.id : null }); };
+      if (r.dataset.path) r.oncontextmenu = (e) => { e.preventDefault(); itemMenu(e, { path: r.dataset.path, name: r.dataset.name, size: +r.dataset.size, id: r.dataset.kind === 'dir' ? +r.dataset.id : null }); };
       if (r.dataset.kind === 'dir' && r.dataset.id) r.onclick = () => openNode(+r.dataset.id);
       const b = $('.rev', r);
       if (b) b.onclick = (e) => { e.stopPropagation(); reveal(`${l.path.replace(/\\$/, '')}\\${r.dataset.name}`); };

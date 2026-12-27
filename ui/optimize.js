@@ -161,6 +161,7 @@ async function optRun(profile, picked, restore) {
 
 function renderOptResult() {
   const { res, before, after, run } = op.result;
+  $('#main').scrollTop = 0;
   const ok = res.filter((r) => r.ok), bad = res.filter((r) => !r.ok);
   const freed = ok.reduce((a, r) => a + (r.freed || 0), 0);
   const reboot = ok.some((r) => r.restart === 'reboot' || r.restart === 'logoff') || ok.some((r) => r.group === 'startup');
@@ -183,6 +184,7 @@ const stepList = (res) => `<div class="srun-list done">${res.map((x) => `<div cl
 /** Runs steps ({label, icon, admin, acts}) as one batch and shows how far it is. */
 async function runSteps(body, steps, { title, restore = false, run = null, note = '' }) {
   const C = 2 * Math.PI * 21;
+  $('#main').scrollTop = 0;
   // Steps with the same label are one line on screen (a cache in several folders).
   body.innerHTML = `<div class="card srun land"><div class="srun-top"><div class="srun-art"><svg viewBox="0 0 52 52"><circle class="rt" cx="26" cy="26" r="21"/><circle class="rv" cx="26" cy="26" r="21" stroke-dasharray="${C}" stroke-dashoffset="${C}"/></svg><span class="num rp">0 %</span></div>
       <div><b class="rnow">Pripravujem…</b><span>${steps.length} ${plural(steps.length, 'krok', 'kroky', 'krokov')}${steps.some((s) => s.admin) || restore ? ' · ak sa objaví okno UAC, potvrď ho' : ''}${note ? ` · ${esc(note)}` : ''}</span></div></div>

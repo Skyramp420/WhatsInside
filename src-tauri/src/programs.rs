@@ -128,7 +128,7 @@ pub fn role_of(name: &str, publisher: &str, kind: &str) -> &'static str {
     }
     const RUNTIME: &[&str] = &[
         "visual c++", "redistributable", ".net runtime", ".net framework", ".net desktop", ".net host", "windows desktop runtime", "webview2", "asp.net", "directx", "openal", "vulkan runtime", "xna framework", "physx",
-        "windows sdk", "windows software development kit", "java runtime", "edge update", "steamworks", "microsoft update health", "msxml", "windows app runtime",
+        "windows sdk", "windows software development kit", "java runtime", "edge update", "steamworks", "microsoft update health", "msxml", "windows app runtime", "clr types", "odbc driver", "ole db driver", "maintenance service", "python launcher",
     ];
     if RUNTIME.iter().any(|r| n.contains(r)) {
         return "runtime";
@@ -176,7 +176,7 @@ pub fn from_entry(e: &Entry, nsis: impl Fn(&str) -> bool, exists: impl Fn(&str) 
     let kind = kind_of(e, nsis);
     let name = e.get("DisplayName").to_string();
     let publisher = e.get("Publisher").to_string();
-    let icon = e.get("DisplayIcon").trim_matches('"').split(".exe").next().filter(|s| !s.is_empty()).map(|s| format!("{s}.exe")).filter(|s| exists(s));
+    let icon = e.get("DisplayIcon").trim_matches('"').split(".exe").next().filter(|s| !s.is_empty()).map(|s| format!("{s}.exe")).filter(|s| exists(s) && !crate::catalog::is_windows_path(s));
     let dir = clean_dir(e.get("InstallLocation")).or_else(|| {
         // No folder given: the uninstaller usually sits in it.
         if matches!(kind, "inno" | "nsis") {
@@ -504,6 +504,18 @@ pub fn list() -> Vec<Program> {
     // The same program registered twice (64 and 32-bit view).
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.version.cmp(&b.version)).then(a.id.cmp(&b.id)));
     out.dedup_by(|a, b| a.name == b.name && a.version == b.version && a.id.split('|').nth(1) == b.id.split('|').nth(1));
+    // Packages that don't say where they are.
+    let roots: Vec<_> = ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(|v| std::env::var(v).ok()).collect();
+    let seen = std::cell::RefCell::new(HashMap::<String, Vec<String>>::new());
+    for p in out.iter_mut().filter(|p| p.dir.is_none() && p.role == "app") {
+        p.dir = roots.iter().find_map(|r| {
+            let kids = |sub: &str| {
+                let d = if sub.is_empty() { r.clone() } else { format!(r"{r}\{sub}") };
+                seen.borrow_mut().entry(d.clone()).or_insert_with(|| crate::leftovers::subfolders(Path::new(&d))).clone()
+            };
+            crate::leftovers::guess_dir(p, &kids).map(|d| format!(r"{r}\{d}"))
+        });
+    }
     let games = crate::games::list();
     let mut steam = HashMap::new();
     if let Some(root) = crate::games::steam_root() {

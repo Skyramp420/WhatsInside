@@ -43,6 +43,7 @@ const SHARED: &[&str] = &[
     "uninstallinformation", "installshieldinstallationinformation", "connecteddevicesplatform", "comms", "crashdumps", "d3dscache", "elevateddiagnostics", "publishers", "virtualstore", "historie", "history", "temporaryinternetfiles", "startmenu",
     "regid199112commicrosoft", "softwaredistribution", "ssh", "usoprivate", "usoshared", "defaultuser", "applicationdata", "documents", "desktop", "templates", "oracle", "javasoft", "java", "cache", "caches", "logs", "local", "roaming", "wheretheapp", "wherestheapp",
     "whatsinside", "placeholdertilelogofolder", "peerdistrepub", "programdata", "system", "software", "default", "users", "public", "microsoftnet", "microsoftoffice", "microsoftsdks", "microsoftvisualstudio", "microsoftonedrive", "edgeupdate", "nuget", "npm", "npmcache", "pip", "python",
+    "hyperv", "packagemanagement", "powershell", "applicationverifier", "htmlhelpworkshop", "onlineservices", "wsl", "docker", "chocolatey", "scoop", "winget",
 ];
 
 /// Names too common to say whose something is.
@@ -187,6 +188,18 @@ pub fn matching(names: &Names, others: &[Names], children: &dyn Fn(&str) -> Vec<
     out
 }
 
+/// Program folder of an entry that doesn't say where it is (many MSI
+/// packages): the one folder in Program Files that carries its exact name.
+pub fn guess_dir(p: &Program, children: &dyn Fn(&str) -> Vec<String>) -> Option<String> {
+    let n = names_of(p);
+    let own = |s: &str| n.full.contains(&compact(s));
+    let top = children("");
+    if let Some(d) = top.iter().find(|d| own(d)) {
+        return Some(d.clone());
+    }
+    top.iter().filter(|d| n.is_publisher(d) || compact(p.publisher.split_whitespace().next().unwrap_or("")) == compact(d)).find_map(|d| children(d).into_iter().find(|c| own(c) || n.alias.contains(&compact(c))).map(|c| format!("{d}\\{c}")))
+}
+
 /// True when `path` is `dir` or inside it.
 pub fn inside(path: &str, dir: &str) -> bool {
     let n = |s: &str| s.trim_matches('"').trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
@@ -225,7 +238,7 @@ pub fn shortcut_target(b: &[u8]) -> Option<String> {
     (o > 0 && s.is_ascii() && s.get(1) == Some(&b':')).then(|| String::from_utf8_lossy(s).into_owned())
 }
 
-fn subfolders(dir: &Path) -> Vec<String> {
+pub fn subfolders(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.file_name().to_string_lossy().into_owned()).collect()
 }
 
@@ -319,7 +332,8 @@ fn starters(items: &[crate::autostart::Item], program: &str, test: impl Fn(&str)
         .iter()
         .filter_map(|i| {
             let exe = command_exe(&i.command)?;
-            if !test(&exe) || crate::catalog::is_windows_path(&exe) {
+            // Microsoft's own updaters repair themselves; not ours to judge.
+            if !test(&exe) || crate::catalog::is_windows_path(&exe) || exe.to_lowercase().contains(r"\microsoft\edge") {
                 return None;
             }
             let base = Item { why: format!("Spúšťa {exe}, čo už neexistuje."), sure: "sure".into(), program: program.into(), title: i.name.clone(), ..Default::default() };
@@ -371,30 +385,14 @@ fn dedupe(mut v: Vec<Item>) -> Vec<Item> {
     v
 }
 
-/// What a folder without any known owner looks like from inside.
-fn has_programs(d: &Path, depth: u32) -> bool {
-    std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| {
-        let p = e.path();
-        if p.is_dir() {
-            depth < 4 && has_programs(&p, depth + 1)
-        } else {
-            p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe") || x.eq_ignore_ascii_case("dll"))
-        }
-    })
-}
-
-fn newest(d: &Path, depth: u32) -> Option<std::time::SystemTime> {
-    std::fs::read_dir(d).into_iter().flatten().flatten().filter_map(|e| if e.path().is_dir() { if depth < 5 { newest(&e.path(), depth + 1) } else { None } } else { e.metadata().ok()?.modified().ok() }).max()
-}
-
 /// Folders in the usual places that no installed program claims.
 pub fn orphan_folders(installed: &[Program], used: &[String], roots: &[(PathBuf, bool)]) -> Vec<Item> {
     let names: Vec<Names> = installed.iter().map(names_of).collect();
-    let mut out = Vec::new();
+    let mut found = Vec::new();
     for (root, user) in roots {
         for name in subfolders(root) {
             let c = compact(&name);
-            if SHARED.contains(&c.as_str()) || c.starts_with("windows") || c.starts_with("microsoft") || name.starts_with(['.', '{']) || names.iter().any(|n| n.hit(&name).is_some() || n.is_publisher(&name) || (c.len() > 3 && n.full.iter().any(|f| f.contains(&c) || c.contains(f.as_str())))) {
+            if SHARED.contains(&c.as_str()) || c.starts_with("windows") || c.starts_with("microsoft") || c.starts_with("regid") || name.starts_with(['.', '{']) || names.iter().any(|n| n.hit(&name).is_some() || n.is_publisher(&name) || (c.len() > 3 && n.full.iter().any(|f| f.contains(&c) || c.contains(f.as_str())))) {
                 continue;
             }
             let path = root.join(&name);
@@ -402,24 +400,31 @@ pub fn orphan_folders(installed: &[Program], used: &[String], roots: &[(PathBuf,
             if installed.iter().filter_map(|i| i.dir.as_deref()).any(|d| inside(d, &ps)) || used.iter().any(|u| inside(u, &ps)) {
                 continue;
             }
-            let size = crate::storage::folder_size(&path);
-            let mk = |sure: &str, why: &str| Item { kind: "folder".into(), path: ps.clone(), title: name.clone(), why: why.into(), size, sure: sure.into(), ..Default::default() };
-            if *user {
-                // Personal data of an unknown app: only when it's big and long untouched.
-                let days = newest(&path, 0).and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() / 86_400).unwrap_or(0);
-                if size > 50 << 20 && days > 365 {
-                    out.push(mk("maybe", "Dáta appky, ktorú medzi nainštalovanými nevidím. Viac ako rok sa v nich nič nezmenilo."));
-                }
-            } else if size == 0 {
-                out.push(mk("sure", "Prázdny priečinok."));
-            } else if !has_programs(&path, 0) {
-                out.push(mk("likely", "Nie je v ňom žiadny program, len zvyšné súbory."));
-            } else {
-                out.push(mk("maybe", "Medzi nainštalovanými ho nevidím. Môže to byť aj prenosná appka, ktorú používaš."));
-            }
+            found.push((path, name, *user || root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("ProgramData"))));
         }
     }
-    out
+    use rayon::prelude::*;
+    found
+        .into_par_iter()
+        .filter_map(|(path, name, data)| {
+            let i = crate::storage::folder_info(&path);
+            let days = i.newest.and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() / 86_400).unwrap_or(0);
+            let (sure, why) = if i.files == 0 {
+                ("sure", "Prázdny priečinok.")
+            } else if data {
+                // Data of an unknown app: only when it's big and long untouched.
+                if i.size < 50 << 20 || days <= 365 {
+                    return None;
+                }
+                ("maybe", "Dáta appky, ktorú medzi nainštalovanými nevidím. Viac ako rok sa v nich nič nezmenilo.")
+            } else if !i.programs {
+                ("likely", "Nie je v ňom žiadny program, len zvyšné súbory.")
+            } else {
+                ("maybe", "Medzi nainštalovanými ho nevidím. Môže to byť aj prenosná appka, ktorú používaš.")
+            };
+            Some(Item { kind: "folder".into(), path: path.to_string_lossy().into_owned(), title: name, why: why.into(), size: i.size, sure: sure.into(), ..Default::default() })
+        })
+        .collect()
 }
 
 /// Leftovers of programs that were removed some time ago.
@@ -700,6 +705,14 @@ mod tests {
         let only = |s: &str| if s.is_empty() { vec!["Acme".to_string()] } else { vec!["VideoStudio Pro".to_string()] };
         assert_eq!(matching(&gone, &[], &only), [("Acme".to_string(), "sure")]);
         assert_eq!(matching(&gone, &[paint], &only), [(r"Acme\VideoStudio Pro".to_string(), "sure")]);
+    }
+
+    #[test]
+    fn guesses_folders_of_msi_packages() {
+        let kids = |s: &str| -> Vec<String> { match s { "" => vec!["Google", "nodejs", "Mongo"], "Google" => vec!["Chrome", "Update"], _ => vec![] }.into_iter().map(String::from).collect() };
+        assert_eq!(guess_dir(&prog("Google Chrome", "Google LLC", None), &kids).as_deref(), Some(r"Google\Chrome"));
+        assert_eq!(guess_dir(&prog("Node.js", "Node.js Foundation", None), &kids).as_deref(), Some("nodejs"));
+        assert_eq!(guess_dir(&prog("Google Earth", "Google LLC", None), &kids), None);
     }
 
     #[test]

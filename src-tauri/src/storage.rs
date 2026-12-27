@@ -667,16 +667,46 @@ pub fn clean_rule(path: &str) -> Option<&'static CacheRule> {
     })
 }
 
-/// Size of a folder, following no links.
+/// What a folder holds, from one walk over it.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct FolderInfo {
+    pub size: u64,
+    pub files: u64,
+    pub newest: Option<SystemTime>,
+    /// Holds an .exe or .dll.
+    pub programs: bool,
+}
+
+/// Follows no links; subfolders are read in parallel.
+pub fn folder_info(p: &Path) -> FolderInfo {
+    let mut i = FolderInfo::default();
+    let Ok(rd) = std::fs::read_dir(p) else { return i };
+    let mut dirs = Vec::new();
+    for e in rd.flatten() {
+        match e.file_type() {
+            Ok(t) if t.is_symlink() => {}
+            Ok(t) if t.is_dir() => dirs.push(e.path()),
+            _ => {
+                i.files += 1;
+                if let Ok(m) = e.metadata() {
+                    i.size += m.len();
+                    i.newest = i.newest.max(m.modified().ok());
+                }
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                i.programs |= n.ends_with(".exe") || n.ends_with(".dll");
+            }
+        }
+    }
+    dirs.into_par_iter().map(|d| folder_info(&d)).collect::<Vec<_>>().into_iter().fold(i, |a, b| FolderInfo {
+        size: a.size + b.size,
+        files: a.files + b.files,
+        newest: a.newest.max(b.newest),
+        programs: a.programs || b.programs,
+    })
+}
+
 pub fn folder_size(p: &Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(p) else { return 0 };
-    rd.flatten()
-        .map(|e| match e.file_type() {
-            Ok(t) if t.is_symlink() => 0,
-            Ok(t) if t.is_dir() => folder_size(&e.path()),
-            _ => e.metadata().map(|m| m.len()).unwrap_or(0),
-        })
-        .sum()
+    folder_info(p).size
 }
 
 /// Anything inside changed within the last day.

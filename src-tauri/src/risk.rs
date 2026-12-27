@@ -74,7 +74,7 @@ pub fn judge(f: &Facts) -> Vec<Reason> {
         add(80, "Má názov súčasti Windowsu, ale beží z iného priečinka.");
     }
     match &f.signature {
-        Signature::Tampered => add(60, "Súbor bol po podpísaní zmenený."),
+        Signature::Tampered => add(75, "Súbor bol po podpísaní zmenený."),
         Signature::Untrusted { by } => add(20, &if by.is_empty() { "Podpisu Windows nedôveruje alebo už neplatí.".to_string() } else { format!("Podpisu od {by} Windows nedôveruje alebo už neplatí.") }),
         Signature::None => add(15, "Nemá digitálny podpis, nevidno, kto ho vydal."),
         _ => {}
@@ -114,8 +114,10 @@ pub fn judge(f: &Facts) -> Vec<Reason> {
 /// "high" = check it now, "mid" = worth a look, "" = nothing special.
 pub fn level(reasons: &[Reason]) -> &'static str {
     match reasons.iter().map(|r| r.points).sum::<u32>() {
-        60.. => "high",
-        35..=59 => "mid",
+        // An unsigned installer that unpacks to Temp and downloads the rest gets
+        // 60; that's common, so it takes more than that to raise the alarm.
+        70.. => "high",
+        35..=69 => "mid",
         _ => "",
     }
 }
@@ -428,6 +430,8 @@ mod tests {
         let drop = Facts { hidden_start: true, online: true, age_days: Some(1), ..f("kx8f2qz9.exe", r"C:\Users\a\AppData\Local\Temp\kx8f2qz9.exe", Signature::None) };
         assert_eq!(l(&drop), "high");
         assert_eq!(l(&f("tool.exe", r"C:\Users\a\AppData\Local\Temp\tool.exe", Signature::None)), "mid");
+        let installer = Facts { online: true, age_days: Some(0), ..f("setup.exe", r"C:\Users\a\AppData\Local\Temp\is-1\setup.exe", Signature::None) };
+        assert_eq!(l(&installer), "mid");
     }
 
     #[test]

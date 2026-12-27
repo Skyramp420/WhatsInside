@@ -6,6 +6,7 @@ const sf = { list: null, busy: false, guard: { on: false, with_windows: false },
 
 async function guardInit() {
   sf.guard = await invoke('guard_get').catch(() => sf.guard);
+  if (sf.guard.on) idleStatus();
   if (T) T.event?.listen('guard-alert', (e) => toast(e.payload.title, 'err'));
 }
 

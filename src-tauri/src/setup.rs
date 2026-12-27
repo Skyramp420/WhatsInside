@@ -150,6 +150,61 @@ pub fn explain(id: &str, install: bool, code: i32, out: &str) -> String {
     }
 }
 
+/// winget's code for "this installer refuses to run as admin".
+pub const NOT_AS_ADMIN: &str = "0x8A150056";
+
+/// Something with a newer version waiting.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Update {
+    pub id: String,
+    pub name: String,
+    pub current: String,
+    pub available: String,
+}
+
+/// winget itself and the runtime our window runs on. Both update on their
+/// own, and replacing them mid-update would cut us off.
+const SELF_UPDATING: &[&str] = &["Microsoft.AppInstaller", "Microsoft.EdgeWebView2Runtime"];
+
+/// Reads the table `winget upgrade` prints. Its headers are translated, so
+/// columns are found by position: a column starts where the header has a
+/// word and every row has a gap right before it.
+pub fn parse_upgrades(out: &str) -> Vec<Update> {
+    let lines: Vec<Vec<char>> = out.lines().map(|l| l.rsplit('\r').next().unwrap_or(l).trim_end().chars().collect()).collect();
+    let Some(rule) = lines.iter().position(|l| l.len() > 20 && l.iter().all(|&c| c == '-')) else { return Vec::new() };
+    if rule == 0 {
+        return Vec::new();
+    }
+    let head = &lines[rule - 1];
+    let end = lines[rule + 1..].iter().position(|l| l.is_empty() || l.len() < head.len() / 3).map(|i| rule + 1 + i).unwrap_or(lines.len());
+    let rows = &lines[rule + 1..end];
+    let gap = |l: &[char], i: usize| l.get(i - 1).is_none_or(|c| *c == ' ');
+    let mut cols: Vec<usize> = vec![0];
+    for i in 1..head.len() {
+        if head[i] != ' ' && head[i - 1] == ' ' && rows.iter().all(|r| gap(r, i)) {
+            cols.push(i);
+        }
+    }
+    if cols.len() < 4 {
+        return Vec::new();
+    }
+    let cell = |r: &[char], k: usize| -> String {
+        let (a, b) = (cols[k].min(r.len()), cols.get(k + 1).copied().unwrap_or(r.len()).min(r.len()));
+        r[a..b].iter().collect::<String>().trim().to_string()
+    };
+    rows.iter()
+        .map(|r| Update { name: cell(r, 0), id: cell(r, 1), current: cell(r, 2), available: cell(r, 3) })
+        // A shortened id (…) can't be used, the last line is a summary.
+        .filter(|u| safe_id(&u.id) && u.available.chars().any(|c| c.is_ascii_digit()) && !SELF_UPDATING.contains(&u.id.as_str()))
+        .collect()
+}
+
+/// Package ids are Vendor.App made of plain characters; nothing else gets
+/// anywhere near a command line.
+pub fn safe_id(id: &str) -> bool {
+    id.len() < 128 && id.contains('.') && !id.starts_with('-') && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
+}
+
 pub fn valid_id(id: &str) -> bool {
     find(id).is_some()
 }
@@ -183,6 +238,28 @@ mod platform {
         }
     }
 
+    pub fn updates() -> Result<Vec<super::Update>, String> {
+        let o = winget(&["upgrade", "--source", "winget", "--accept-source-agreements", "--disable-interactivity"])
+            .map_err(|_| "Chýba winget (Inštalátor aplikácií z Microsoft Store).".to_string())?;
+        Ok(super::parse_upgrades(&crate::autostart::decode(&o.stdout)))
+    }
+
+    pub fn upgrade(id: &str) -> Result<(), String> {
+        if !super::safe_id(id) {
+            return Err("Neplatný balík.".into());
+        }
+        let o = winget(&["upgrade", "--id", id, "-e", "--silent", "--source", "winget", "--accept-source-agreements", "--accept-package-agreements", "--disable-interactivity"]).map_err(|e| e.to_string())?;
+        let code = o.status.code().unwrap_or(-1);
+        if super::ok_code(code) {
+            return Ok(());
+        }
+        let hex = format!("0x{:08X}", code as u32);
+        if hex == super::NOT_AS_ADMIN {
+            return Err(format!("Inštalátor nechce bežať ako správca ({hex})."));
+        }
+        Err(super::explain(id, true, code, &crate::autostart::decode(&o.stdout)))
+    }
+
     pub fn status() -> super::Status {
         let tmp = std::env::temp_dir().join(format!("whatsinside-winget-{}.json", std::process::id()));
         let path = tmp.to_string_lossy().to_string();
@@ -209,13 +286,19 @@ mod platform {
     pub fn run(_: &str, _: bool) -> Result<(), String> {
         Err("Len na Windows.".into())
     }
+    pub fn updates() -> Result<Vec<super::Update>, String> {
+        Err("Len na Windows.".into())
+    }
+    pub fn upgrade(_: &str) -> Result<(), String> {
+        Err("Len na Windows.".into())
+    }
     pub fn status() -> super::Status {
         super::status_from(false, &[], String::new(), false, false)
     }
 }
 
 #[cfg_attr(not(windows), allow(unused_imports))]
-pub use platform::{run, status};
+pub use platform::{run, status, updates, upgrade};
 
 #[cfg(test)]
 mod tests {
@@ -232,6 +315,19 @@ mod tests {
         assert!(s.remove.iter().find(|a| a.id == "Microsoft.Edge").unwrap().installed);
         assert!(s.edge_removable);
         assert!(!status_from(true, &[], "US".into(), true, false).edge_removable);
+    }
+
+    #[test]
+    fn reads_winget_updates_in_any_language() {
+        let t = "\r   - \r                 \rNázov                     ID                    Verzia     K dispozícii Zdroj\n-----------------------------------------------------------------------------------\nMozilla Firefox (x64 sk)  Mozilla.Firefox       140.0      145.0.1      winget\nNotepad++ (64-bit x64)    Notepad++.Notepad++   8.6.1      8.8          winget\nVelmi dlhy nazov appky s  Vendor.VeryLongIdent… 1.0        2.0          winget\n3 dostupné inovácie.\n\nNasledujúce balíky majú k dispozícii inováciu, ale vyžadujú explicitné zacielenie:\nNázov ID\n";
+        let u = parse_upgrades(t);
+        assert_eq!(u.len(), 2, "{u:?}");
+        assert_eq!((u[0].id.as_str(), u[0].name.as_str()), ("Mozilla.Firefox", "Mozilla Firefox (x64 sk)"));
+        assert_eq!((u[1].current.as_str(), u[1].available.as_str()), ("8.6.1", "8.8"));
+        let own = "Name          Id                     Version Available Source\n---------------------------------------------------------\nApp Installer Microsoft.AppInstaller 1.26    1.29      winget\n7-Zip         7zip.7zip              24.08   25.01     winget\n";
+        assert_eq!(parse_upgrades(own).iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["7zip.7zip"]);
+        assert!(parse_upgrades("No installed package found matching input criteria.").is_empty());
+        assert!(safe_id("Notepad++.Notepad++") && !safe_id("a.b --override x") && !safe_id("--all.x"));
     }
 
     #[test]

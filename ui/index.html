@@ -6,6 +6,8 @@
 <title>WhatsInside</title>
 <link rel="stylesheet" href="styles.css">
 <script src="theme.js"></script>
+<script src="i18n-en.js"></script>
+<script src="i18n.js"></script>
 </head>
 <body>
 <header class="titlebar" data-tauri-drag-region>
@@ -35,8 +37,10 @@
     <button data-view="windows"><svg viewBox="0 0 16 16"><path d="M2 2.5h5.3v5.3H2zM8.7 2.5H14v5.3H8.7zM2 8.2h5.3v5.3H2zM8.7 8.2H14v5.3H8.7z"/></svg>Windows<span class="count" id="winCount"></span></button>
     <button data-view="setup"><svg viewBox="0 0 16 16"><path d="M8 1.6l1.5 3.3 3.3 1.5-3.3 1.5L8 11.2 6.5 7.9 3.2 6.4l3.3-1.5z"/><path d="M12.6 10.6l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6z"/></svg>Nový Windows</button>
     <button data-view="storage"><svg viewBox="0 0 16 16"><rect x="1.8" y="3" width="12.4" height="10" rx="2"/><path d="M1.8 9.5h12.4M11.2 11.3h.01"/></svg>Úložisko</button>
-    <button data-view="procs"><svg viewBox="0 0 16 16"><path d="M1.5 8.5h3l2-5 3 9 2-4h3"/></svg>Procesy</button>
+    <button data-view="programs"><svg viewBox="0 0 16 16"><rect x="2" y="2" width="5" height="5" rx="1.4"/><rect x="9" y="2" width="5" height="5" rx="1.4"/><rect x="2" y="9" width="5" height="5" rx="1.4"/><path d="M9.5 9.5l4 4M13.5 9.5l-4 4"/></svg>Programy<span class="count" id="progCount"></span></button>
+    <button data-view="procs"><svg viewBox="0 0 16 16"><path d="M1.5 8.5h3l2-5 3 9 2-4h3"/></svg>Procesy<span class="count" id="riskCount"></span></button>
     <button data-view="startup"><svg viewBox="0 0 16 16"><path d="M8 1.8v5.4"/><path d="M4.4 4.1a5.3 5.3 0 1 0 7.2 0"/></svg>Po spustení<span class="count" id="startupCount"></span></button>
+    <button data-view="care"><svg viewBox="0 0 16 16"><path d="M10.2 2.4a3.4 3.4 0 0 0-3.9 4.5L2.2 11a1.6 1.6 0 0 0 0 2.3l.5.5a1.6 1.6 0 0 0 2.3 0l4.1-4.1a3.4 3.4 0 0 0 4.5-3.9l-2 2-2.1-.6-.6-2.1z"/></svg>Údržba<span class="count" id="careCount"></span></button>
     <button data-view="hw"><svg viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1.6"/><path d="M6.5 1.5V4M9.5 1.5V4M6.5 12v2.5M9.5 12v2.5M1.5 6.5H4M1.5 9.5H4M12 6.5h2.5M12 9.5h2.5"/></svg>Hardvér</button>
     <button data-view="stability"><svg viewBox="0 0 16 16"><path d="M8 1.6l5 2v4c0 3.2-2.1 5.7-5 6.8-2.9-1.1-5-3.6-5-6.8v-4z"/><path d="M5.6 8.2l1.7 1.7 3.2-3.4"/></svg>Stabilita<span class="count" id="stabCount"></span></button>
     <button data-view="history"><svg viewBox="0 0 16 16"><path d="M2.2 8a5.8 5.8 0 1 0 1.7-4.1"/><path d="M2 2.5v2.8h2.8"/><path d="M8 5v3.2l2.2 1.4"/></svg>História<span class="count" id="historyCount"></span></button>
@@ -49,7 +53,7 @@
     <div class="bar" id="statusBar" hidden><i></i></div>
   </div>
   <button class="themebtn" id="theme"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.3M8 13.2v1.3M1.5 8h1.3M13.2 8h1.3M3.4 3.4l.9.9M11.7 11.7l.9.9M3.4 12.6l.9-.9M11.7 4.3l.9-.9"/></svg><span id="themeLabel">Téma</span></button>
-  <button class="ver" id="appVer" title="Skontrolovať aktualizácie"></button>
+  <div class="verrow"><button class="ver" id="lang" title="Language"></button> <button class="ver" id="appVer" title="Skontrolovať aktualizácie"></button></div>
 </aside>
 
 <main id="main">
@@ -59,6 +63,7 @@
       <div><h1>Pomocník</h1><div class="sub" id="helperSub">Pozriem sa, čo sa dá na tvojom PC zlepšiť</div></div>
       <div class="actions"><button class="btn" id="helperRefresh"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3"/></svg>Skontrolovať znova</button></div>
     </div>
+    <div id="optBox"></div>
     <div id="measureBox"></div>
     <div id="helperBody"></div>
   </section>
@@ -117,6 +122,27 @@
     <div id="storageBody"></div>
   </section>
 
+  <!-- Programs -->
+  <section class="view" id="v-programs">
+    <div class="head">
+      <div><h1>Programy</h1><div class="sub">Odinštaluj, čo nepoužívaš, aj so zvyškami</div></div>
+      <div class="actions">
+        <label class="search"><svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5l3.5 3.5"/></svg><input id="progSearch" placeholder="Hľadať" spellcheck="false"></label>
+        <button class="btn" id="progRefresh"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3"/></svg>Obnoviť</button>
+      </div>
+    </div>
+    <div id="progBody"></div>
+  </section>
+
+  <!-- Care -->
+  <section class="view" id="v-care">
+    <div class="head">
+      <div><h1>Údržba</h1><div class="sub">Aktualizácie appiek, bezpečnosť a oprava Windowsu</div></div>
+      <div class="actions"><button class="btn" id="careRefresh"><svg viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3"/></svg>Obnoviť</button></div>
+    </div>
+    <div id="careBody"></div>
+  </section>
+
   <!-- Processes -->
   <section class="view" id="v-procs">
     <div class="head">
@@ -124,6 +150,7 @@
       <div class="actions">
         <label class="search"><svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5l3.5 3.5"/></svg><input id="psearch" placeholder="Hľadať" spellcheck="false"></label>
         <button class="btn" id="idleBtn"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.3 1.5"/></svg>Zmerať v pokoji</button>
+        <button class="btn" id="idleLong" data-tip="Beží na pozadí, kým normálne pracuješ. Ukáže appky, ktoré zaťažujú PC stále.">5 minút</button>
         <div class="seg" id="psort"><div class="knob"></div><button data-k="ram" class="on">RAM</button><button data-k="cpu">CPU</button><button data-k="io">Disk</button></div>
       </div>
     </div>
@@ -134,6 +161,7 @@
       <div class="card stat"><div class="k">Výrobcovské RGB appky</div><div class="v num" id="sRgb">–</div></div>
     </div>
     <div id="idleBox"></div>
+    <div id="safetyBox"></div>
     <div class="chips" id="pchips"></div>
     <div class="card ptable">
       <div class="phead"><span>Appka</span><span></span><span>CPU</span><span>RAM</span><span>Disk</span></div>
@@ -200,5 +228,10 @@
 <div class="toasts" id="toasts"></div>
 <script src="mock.js"></script>
 <script src="app.js"></script>
+<script src="optimize.js"></script>
+<script src="programs.js"></script>
+<script src="safety.js"></script>
+<script src="care.js"></script>
+<script src="start.js"></script>
 </body>
 </html>

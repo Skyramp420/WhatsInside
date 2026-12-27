@@ -103,19 +103,43 @@ impl Sampler {
     }
 }
 
+/// The first of these programs that is running, by a name people know.
+pub fn running(exes: &[&str]) -> Option<String> {
+    if exes.is_empty() {
+        return None;
+    }
+    let p = platform::processes().into_iter().find(|p| exes.contains(&p.exe.to_lowercase().as_str()))?;
+    Some(match catalog::find(&[&p.exe]) {
+        Some(a) => a.name.to_string(),
+        None => p.exe.trim_end_matches(".exe").to_string(),
+    })
+}
+
+/// Running programs: pid, exe name and path (when Windows tells it).
+pub fn paths() -> Vec<(u32, String, Option<String>)> {
+    platform::processes().into_iter().map(|p| (p.pid, p.exe, p.path)).collect()
+}
+
 /// Groups processes by catalog app, Windows itself, or exe name.
 pub fn group(procs: Vec<(RawProc, f32, f64)>, services: &HashMap<u32, Vec<String>>) -> Vec<Group> {
     let mut map: HashMap<String, Group> = HashMap::new();
     for (r, cpu, io_bps) in procs {
         let path = r.path.as_deref().unwrap_or("");
-        let (key, name, verdict, about) = if let Some(app) = catalog::find(&[&r.exe, path]) {
+        let (key, name, verdict, about) = if catalog::is_impostor(&r.exe, r.path.as_deref()) {
+            (
+                format!("fake:{}", path.to_lowercase()),
+                r.exe.clone(),
+                Verdict::Unknown,
+                Some("Volá sa ako súčasť Windowsu, ale beží z iného priečinka. Tak sa maskuje škodlivý softvér, preskenuj ho Defenderom."),
+            )
+        } else if let Some(app) = catalog::find(&[&r.exe, path]) {
             (
                 app.name.to_string(),
                 app.name.to_string(),
                 app.verdict,
                 Some(app.about),
             )
-        } else if catalog::is_system_name(&r.exe) || catalog::is_windows_path(path) || r.pid <= 4 {
+        } else if r.pid <= 4 || catalog::is_windows_process(&r.exe, r.path.as_deref()) {
             (
                 "windows".to_string(),
                 "Windows".to_string(),
@@ -390,6 +414,7 @@ mod tests {
                 13,
             ),
             raw(12, "svchost.exe", None, 5),
+            raw(20, "svchost.exe", Some(r"C:\Users\a\AppData\Local\Temp\svchost.exe"), 3),
             raw(13, "dwm.exe", Some(r"C:\Windows\System32\dwm.exe"), 100),
             raw(
                 14,
@@ -413,7 +438,8 @@ mod tests {
             vec![
                 ("chrome", 2, 500),
                 ("Windows", 2, 105),
-                ("GIGABYTE Control Center", 2, 34)
+                ("GIGABYTE Control Center", 2, 34),
+                ("svchost.exe", 1, 3)
             ]
         );
         assert_eq!(g[2].verdict, Verdict::Rgb);

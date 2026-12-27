@@ -49,10 +49,49 @@ pub enum Action {
         path: String,
         label: String,
     },
-    /// Move files or folders to the Recycle Bin.
+    /// Move files or folders to the Recycle Bin. `permanent` deletes them for
+    /// good and is only sent after the user confirmed exactly that.
     Trash {
         path: String,
         label: String,
+        #[serde(default)]
+        permanent: bool,
+    },
+    /// Move a file or folder into another folder (Windows shows its progress).
+    Move {
+        path: String,
+        dest: String,
+        label: String,
+    },
+    /// Put a tweak back to what it was before we changed it.
+    Revert {
+        id: String,
+        name: String,
+        key: String,
+        prev: Vec<tweaks::Prev>,
+    },
+    /// Tell SSDs which blocks are free (what Windows does weekly).
+    Trim,
+    /// Remove the previous Windows installation with Windows' own Disk Cleanup.
+    RemoveWindowsOld,
+    /// Uninstall a program from the installed list (`programs`), by its id.
+    Program {
+        id: String,
+        name: String,
+        quiet: bool,
+    },
+    /// Remove one leftover found by `leftovers`.
+    Leftover {
+        item: crate::leftovers::Item,
+    },
+    /// Update one app with winget.
+    Upgrade {
+        id: String,
+        name: String,
+    },
+    /// Windows' own repair tools: "sfc", "dism", "components", "dns", "network".
+    Repair {
+        what: String,
     },
     EmptyBin,
     /// System restore point (admin). Added automatically before the first
@@ -92,6 +131,12 @@ fn label(a: &Action) -> Option<String> {
     match a {
         Action::Winget { name, .. } | Action::Uninstall { name, .. } | Action::Startup { name, .. } => Some(name.clone()),
         Action::RestorePoint => Some("Bod obnovenia systému".into()),
+        Action::Revert { name, .. } | Action::Program { name, .. } | Action::Upgrade { name, .. } => Some(name.clone()),
+        Action::Leftover { item } => Some(item.title.clone()),
+        Action::Clean { label, .. } | Action::Trash { label, .. } | Action::Move { label, .. } => Some(label.clone()),
+        Action::Trim => Some("TRIM diskov".into()),
+        Action::RemoveWindowsOld => Some("Stará verzia Windowsu".into()),
+        Action::Repair { what } => Some(crate::care::repair_name(what).into()),
         _ => None,
     }
 }
@@ -105,6 +150,16 @@ pub struct Outcome {
     /// Bytes freed by cleaning.
     #[serde(default)]
     pub freed: Option<u64>,
+    /// What came out of it, when "done" isn't enough (repair tools).
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// What a finished action has to say.
+#[derive(Default)]
+pub struct Done {
+    pub freed: Option<u64>,
+    pub note: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -123,6 +178,18 @@ pub struct Change {
     /// Extra line for the history, e.g. "Uvoľnené 12,3 GB".
     #[serde(default)]
     pub detail: Option<String>,
+    /// How a tweak's setting looked before, so undo restores exactly that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<Vec<tweaks::Prev>>,
+    /// Changes made together (one-click optimization) share this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+}
+
+impl Change {
+    fn new(id: String, name: String) -> Change {
+        Change { at: now(), id, name, toggle: None, enabled: false, undone: false, detail: None, prev: None, run: None }
+    }
 }
 
 /// "12,3 GB" for the history.
@@ -185,7 +252,12 @@ fn always_admin(a: &Action) -> bool {
     match a {
         // Caches inside C:\Windows (update downloads, crash dumps, Windows\Temp).
         Action::Clean { path, .. } => crate::catalog::is_windows_path(path),
-        Action::RestorePoint | Action::EnableProtection => true,
+        Action::RestorePoint | Action::EnableProtection | Action::Trim | Action::RemoveWindowsOld => true,
+        Action::Revert { key, .. } => tweaks::find(key).is_some_and(|t| t.admin),
+        Action::Program { id, .. } => crate::programs::needs_admin(id),
+        Action::Leftover { item } => crate::leftovers::needs_admin(item),
+        Action::Upgrade { id, .. } => !crate::setup::find(id).is_some_and(|p| p.user),
+        Action::Repair { what } => what != "dns",
         Action::Winget { id, .. } => crate::setup::find(id).is_some_and(|p| !p.user),
         Action::Startup { toggle: Toggle::Service { .. }, .. } => true,
         Action::Startup { toggle: Toggle::Tweak { key }, .. } => tweaks::find(key).is_some_and(|t| t.admin),
@@ -204,10 +276,13 @@ fn log_path() -> Option<PathBuf> {
 }
 
 pub fn changes() -> Vec<Change> {
-    log_path()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    let Some(p) = log_path() else { return Vec::new() };
+    let Ok(b) = std::fs::read(&p) else { return Vec::new() };
+    serde_json::from_slice(&b).unwrap_or_else(|_| {
+        // Unreadable: keep it aside instead of overwriting it with an empty one.
+        let _ = std::fs::rename(&p, p.with_extension("json.bad"));
+        Vec::new()
+    })
 }
 
 fn save_changes(c: &[Change]) {
@@ -216,8 +291,28 @@ fn save_changes(c: &[Change]) {
         let _ = std::fs::create_dir_all(d);
     }
     if let Ok(json) = serde_json::to_vec_pretty(c) {
-        let _ = std::fs::write(p, json);
+        // Write next to it and swap, so a crash can't leave half a file.
+        let tmp = p.with_extension("json.new");
+        if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &p).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
+}
+
+const LOG_KEEP: usize = 400;
+
+/// Keeps the history a sensible size without ever dropping something that
+/// can still be undone: the oldest finished entries go first.
+fn trim_log(log: &mut Vec<Change>) {
+    let mut extra = log.len().saturating_sub(LOG_KEEP);
+    log.retain(|c| {
+        let done = c.undone || c.toggle.is_none();
+        if extra > 0 && done {
+            extra -= 1;
+            return false;
+        }
+        true
+    });
 }
 
 /// Services the user switched here, so they stay listed after going manual.
@@ -267,15 +362,17 @@ fn save_restore_state(s: &RestoreState) {
 
 /// Like `apply`, but first makes a restore point when `restore` is on, the
 /// batch changes settings, and the last one is older than a day.
-pub fn apply_with(actions: Vec<Action>, restore: bool) -> Vec<Outcome> {
-    let changes_settings = actions.iter().any(|a| matches!(a, Action::Startup { .. }));
+pub fn apply_with(actions: Vec<Action>, restore: bool, run: Option<String>) -> Vec<Outcome> {
+    let changes_settings = actions
+        .iter()
+        .any(|a| matches!(a, Action::Startup { .. } | Action::Program { .. } | Action::Leftover { .. } | Action::Repair { .. }) && !matches!(a, Action::Repair { what } if what == "dns"));
     let due = now().saturating_sub(restore_state().last) > 86_400;
     if !(restore && changes_settings && due) {
-        return apply(actions);
+        return apply(actions, run);
     }
     let mut all = vec![Action::RestorePoint];
     all.extend(actions);
-    let mut out = apply(all);
+    let mut out = apply(all, run);
     let rp = out.remove(0);
     let mut st = restore_state();
     if rp.ok {
@@ -288,8 +385,76 @@ pub fn apply_with(actions: Vec<Action>, restore: bool) -> Vec<Outcome> {
     out
 }
 
-/// Applies actions: as the user where possible, the rest in one UAC prompt.
-pub fn apply(actions: Vec<Action>) -> Vec<Outcome> {
+/// Applies actions and writes what worked into the history.
+pub fn apply(actions: Vec<Action>, run: Option<String>) -> Vec<Outcome> {
+    // Remember how settings look now, before anything changes.
+    let before: Vec<Option<Vec<tweaks::Prev>>> = actions
+        .iter()
+        .map(|a| match a {
+            Action::Startup { toggle: Toggle::Tweak { key }, .. } => tweaks::find(key).map(tweaks::capture),
+            _ => None,
+        })
+        .collect();
+    let out = execute(&actions);
+    let mut log = changes();
+    for ((a, o), prev) in actions.iter().zip(&out).zip(before) {
+        if !o.ok {
+            continue;
+        }
+        if matches!(a, Action::RestorePoint) {
+            let mut st = restore_state();
+            st.last = now();
+            st.error = None;
+            save_restore_state(&st);
+        }
+        if let Some(c) = log_entry(a, o) {
+            log.push(Change { prev, run: run.clone(), ..c });
+        }
+    }
+    trim_log(&mut log);
+    save_changes(&log);
+    out
+}
+
+/// How an action shows up in the history. None = not worth a line.
+fn log_entry(a: &Action, o: &Outcome) -> Option<Change> {
+    let freed = |text: &str| o.freed.map(|f| format!("{text} {}", human(f)));
+    Some(match a {
+        Action::Startup { id, name, toggle, enable } => Change { toggle: Some(toggle.clone()), enabled: *enable, ..Change::new(id.clone(), name.clone()) },
+        Action::Kill { pid, exe } => Change::new(format!("kill:{pid}"), exe.clone()),
+        Action::Uninstall { full, name } => Change::new(format!("appx:{}", full.split('_').next().unwrap_or(full)), name.clone()),
+        Action::Clean { path, label } => Change { detail: freed("Uvoľnené"), ..Change::new(format!("clean:{}", path.to_lowercase()), label.clone()) },
+        Action::Trash { path, label, permanent } => Change {
+            detail: freed(if *permanent { "Zmazané natrvalo ·" } else { "Do Koša ·" }),
+            ..Change::new(format!("trash:{}", path.to_lowercase()), label.clone())
+        },
+        Action::Move { path, dest, label } => Change { detail: Some(format!("Presunuté do {dest}")), ..Change::new(format!("move:{}", path.to_lowercase()), label.clone()) },
+        Action::EmptyBin => Change { detail: freed("Vysypaný · uvoľnené"), ..Change::new("bin".into(), "Kôš".into()) },
+        Action::RestorePoint => Change { enabled: true, detail: Some("Vytvorený pred zmenami".into()), ..Change::new("restore".into(), "Bod obnovenia systému".into()) },
+        Action::Winget { id, name, install } => Change {
+            enabled: *install,
+            detail: Some(if *install { "Nainštalované cez winget" } else { "Odinštalované" }.into()),
+            ..Change::new(format!("winget:{id}"), name.clone())
+        },
+        Action::Upgrade { id, name } => Change { enabled: true, detail: Some("Aktualizované cez winget".into()), ..Change::new(format!("winget:{id}"), name.clone()) },
+        Action::Program { id, name, .. } => Change { detail: Some("Odinštalované".into()), ..Change::new(format!("program:{}", id.to_lowercase()), name.clone()) },
+        Action::Leftover { item } => Change { detail: o.note.clone().or_else(|| freed("Zvyšok odstránený ·")), ..Change::new(format!("left:{}", item.path.to_lowercase()), item.title.clone()) },
+        Action::Trim => Change { enabled: true, detail: Some("Hotovo".into()), ..Change::new("care:trim".into(), "TRIM diskov".into()) },
+        Action::RemoveWindowsOld => Change { detail: freed("Uvoľnené"), ..Change::new("clean:windows.old".into(), "Stará verzia Windowsu".into()) },
+        Action::Repair { what } => Change { enabled: true, detail: o.note.clone(), ..Change::new(format!("care:{what}"), crate::care::repair_name(what).into()) },
+        Action::Launch { .. } | Action::RestartExplorer | Action::EnableProtection | Action::Revert { .. } => return None,
+    })
+}
+
+fn outcome(r: Result<Done, String>, elevated: bool) -> Outcome {
+    match r {
+        Ok(d) => Outcome { ok: true, error: None, elevated, freed: d.freed, note: d.note },
+        Err(e) => Outcome { ok: false, error: Some(e), elevated, freed: None, note: None },
+    }
+}
+
+/// Runs actions: as the user where possible, the rest in one UAC prompt.
+fn execute(actions: &[Action]) -> Vec<Outcome> {
     let elevated_now = platform::is_admin();
     let mut out = vec![Outcome::default(); actions.len()];
     let mut later = Vec::new();
@@ -302,22 +467,12 @@ pub fn apply(actions: Vec<Action>) -> Vec<Outcome> {
             continue;
         }
         set_progress(done, total, label(a));
-        let r = platform::apply_one(a);
+        out[i] = outcome(platform::apply_one(a), false);
         done += 1;
         set_progress(done, total, None);
-        match r {
-            Ok(freed) => {
-                out[i].ok = true;
-                out[i].freed = freed;
-            }
-            Err(e) => {
-                // Only startup changes are worth a UAC retry.
-                if !elevated_now && matches!(a, Action::Startup { .. }) {
-                    later.push(i);
-                } else {
-                    out[i].error = Some(e);
-                }
-            }
+        // Only setting changes are worth a UAC retry.
+        if !out[i].ok && !elevated_now && matches!(a, Action::Startup { .. } | Action::Revert { .. }) {
+            later.push(i);
         }
     }
     if !later.is_empty() {
@@ -325,13 +480,8 @@ pub fn apply(actions: Vec<Action>) -> Vec<Outcome> {
         match platform::run_elevated(&batch, done, total) {
             Ok(res) => {
                 for (k, &i) in later.iter().enumerate() {
-                    let r = res.get(k).cloned().unwrap_or(Outcome {
-                        ok: false,
-                        error: Some("Bez odpovede.".into()),
-                        elevated: true,
-                        freed: None,
-                    });
-                    out[i] = Outcome { elevated: true, ..r };
+                    out[i] = res.get(k).cloned().unwrap_or(Outcome { error: Some("Bez odpovede.".into()), ..Default::default() });
+                    out[i].elevated = true;
                 }
             }
             Err(e) => {
@@ -340,153 +490,107 @@ pub fn apply(actions: Vec<Action>) -> Vec<Outcome> {
                 }
             }
         }
-    }
-    // Log what worked.
-    let mut log = changes();
-    for (a, o) in actions.iter().zip(&out) {
-        if !o.ok {
-            continue;
-        }
-        match a {
-            Action::Startup { id, name, toggle, enable } => log.push(Change {
-                at: now(),
-                id: id.clone(),
-                name: name.clone(),
-                toggle: Some(toggle.clone()),
-                enabled: *enable,
-                undone: false,
-                detail: None,
-            }),
-            Action::Kill { pid, exe } => log.push(Change {
-                at: now(),
-                id: format!("kill:{pid}"),
-                name: exe.clone(),
-                toggle: None,
-                enabled: false,
-                undone: false,
-                detail: None,
-            }),
-            Action::Uninstall { full, name } => log.push(Change {
-                at: now(),
-                id: format!("appx:{}", full.split('_').next().unwrap_or(full)),
-                name: name.clone(),
-                toggle: None,
-                enabled: false,
-                undone: false,
-                detail: None,
-            }),
-            Action::Clean { path, label } | Action::Trash { path, label } => log.push(Change {
-                at: now(),
-                id: format!("{}:{}", if matches!(a, Action::Clean { .. }) { "clean" } else { "trash" }, path.to_lowercase()),
-                name: label.clone(),
-                toggle: None,
-                enabled: false,
-                undone: false,
-                detail: o.freed.map(|f| {
-                    if matches!(a, Action::Trash { .. }) { format!("Do Koša · {}", human(f)) } else { format!("Uvoľnené {}", human(f)) }
-                }),
-            }),
-            Action::EmptyBin => log.push(Change {
-                at: now(),
-                id: "bin".into(),
-                name: "Kôš".into(),
-                toggle: None,
-                enabled: false,
-                undone: false,
-                detail: o.freed.map(|f| format!("Vysypaný · uvoľnené {}", human(f))),
-            }),
-            Action::RestorePoint => {
-                let mut st = restore_state();
-                st.last = now();
-                st.error = None;
-                save_restore_state(&st);
-                log.push(Change {
-                at: now(),
-                id: "restore".into(),
-                name: "Bod obnovenia systému".into(),
-                toggle: None,
-                enabled: true,
-                undone: false,
-                detail: Some("Vytvorený pred zmenami".into()),
-                })
+        // Some installers refuse to run as admin: those get a second try as the user.
+        for &i in &later {
+            if matches!(actions[i], Action::Upgrade { .. }) && out[i].error.as_deref().is_some_and(|e| e.contains(crate::setup::NOT_AS_ADMIN)) {
+                out[i] = outcome(platform::apply_one(&actions[i]), false);
             }
-            Action::Winget { id, name, install } => log.push(Change {
-                at: now(),
-                id: format!("winget:{id}"),
-                name: name.clone(),
-                toggle: None,
-                enabled: *install,
-                undone: false,
-                detail: Some(if *install { "Nainštalované cez winget" } else { "Odinštalované" }.into()),
-            }),
-            Action::Launch { .. } | Action::RestartExplorer | Action::EnableProtection => {}
         }
     }
-    if log.len() > 300 {
-        let cut = log.len() - 300;
-        log.drain(..cut);
-    }
-    save_changes(&log);
     out
+}
+
+/// The action that takes a logged change back, if there is one.
+fn inverse(c: &Change) -> Option<Action> {
+    let toggle = c.toggle.clone()?;
+    Some(match (&toggle, &c.prev) {
+        (Toggle::Tweak { key }, Some(prev)) => Action::Revert { id: c.id.clone(), name: c.name.clone(), key: key.clone(), prev: prev.clone() },
+        _ => Action::Startup { id: c.id.clone(), name: c.name.clone(), toggle, enable: !c.enabled },
+    })
 }
 
 /// Reverts one logged change.
 pub fn undo(index: usize) -> Result<(), String> {
     let log = changes();
-    let c = log.get(index).cloned().ok_or("Táto zmena už neexistuje.")?;
+    let c = log.get(index).ok_or("Táto zmena už neexistuje.")?;
     if c.undone {
         return Err("Táto zmena už bola vrátená.".into());
     }
-    let toggle = c.toggle.clone().ok_or("Ukončený proces sa vrátiť nedá.")?;
-    let res = apply(vec![Action::Startup {
-        id: c.id.clone(),
-        name: c.name.clone(),
-        toggle,
-        enable: !c.enabled,
-    }]);
-    let r = res.into_iter().next().unwrap_or_default();
+    let a = inverse(c).ok_or("Toto sa vrátiť nedá.")?;
+    let r = execute(&[a]).into_iter().next().unwrap_or_default();
     if !r.ok {
         return Err(r.error.unwrap_or_else(|| "Nepodarilo sa.".into()));
     }
-    // apply() logged the reverse change; the original marked "undone" says it all.
-    let mut log = changes();
-    if log.last().is_some_and(|l| l.id == c.id && l.enabled != c.enabled && !l.undone) {
-        log.pop();
-    }
-    if let Some(x) = log.get_mut(index) {
-        x.undone = true;
-    }
-    save_changes(&log);
+    mark_undone(&[(c.at, c.id.clone())]);
     Ok(())
 }
 
-/// Entry point of the elevated copy: `whatsinside.exe --apply in.json out.json`.
-pub fn run_batch(input: &str, output: &str) {
-    let actions: Vec<Action> = std::fs::read(input)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let progress = format!("{output}.progress");
-    let total = actions.len();
-    let res: Vec<Outcome> = actions
-        .iter()
-        .enumerate()
-        .map(|(k, a)| {
-            let p = Progress { done: k, total, current: label(a) };
-            let _ = std::fs::write(&progress, serde_json::to_vec(&p).unwrap_or_default());
-            match platform::apply_one(a) {
-                Ok(freed) => Outcome { ok: true, error: None, elevated: true, freed },
-                Err(e) => Outcome { ok: false, error: Some(e), elevated: true, freed: None },
-            }
+fn mark_undone(which: &[(u64, String)]) {
+    let mut log = changes();
+    for c in &mut log {
+        if which.iter().any(|(at, id)| *at == c.at && *id == c.id) {
+            c.undone = true;
+        }
+    }
+    save_changes(&log);
+}
+
+/// Changes of one run that can still be taken back: not undone, and nobody
+/// changed the same thing again later.
+fn undoable(log: &[Change], run: &str) -> Vec<usize> {
+    (0..log.len())
+        .rev()
+        .filter(|&i| {
+            let c = &log[i];
+            c.run.as_deref() == Some(run) && !c.undone && c.toggle.is_some() && !log[i + 1..].iter().any(|l| l.id == c.id && !l.undone)
         })
-        .collect();
+        .collect()
+}
+
+/// Reverts everything one optimization changed. Returns (reverted, failed, error).
+pub fn undo_run(run: &str) -> (usize, usize, Option<String>) {
+    let log = changes();
+    let idx = undoable(&log, run);
+    let acts: Vec<Action> = idx.iter().filter_map(|&i| inverse(&log[i])).collect();
+    let res = execute(&acts);
+    let ok: Vec<(u64, String)> = idx.iter().zip(&res).filter(|(_, r)| r.ok).map(|(&i, _)| (log[i].at, log[i].id.clone())).collect();
+    let error = res.iter().find_map(|r| r.error.clone());
+    mark_undone(&ok);
+    (ok.len(), res.len() - ok.len(), error)
+}
+
+/// Entry point of the elevated copy: `whatsinside.exe --apply in.json out.json sha256`.
+/// The hash came with the UAC prompt; if the file changed in the meantime,
+/// somebody else wrote it and nothing runs.
+pub fn run_batch(input: &str, output: &str, sha: &str) {
+    let bytes = std::fs::read(input).unwrap_or_default();
+    let progress = format!("{output}.progress");
+    let res: Vec<Outcome> = if crate::update::sha256_hex(&bytes) != sha {
+        vec![Outcome { error: Some("Zoznam zmien sa pred potvrdením zmenil, nič som nespustil. Skús to znova.".into()), ..Default::default() }; 1]
+    } else {
+        let actions: Vec<Action> = serde_json::from_slice(&bytes).unwrap_or_default();
+        let total = actions.len();
+        actions
+            .iter()
+            .enumerate()
+            .map(|(k, a)| {
+                let p = Progress { done: k, total, current: label(a) };
+                let _ = std::fs::write(&progress, serde_json::to_vec(&p).unwrap_or_default());
+                outcome(platform::apply_one(a), true)
+            })
+            .collect()
+    };
     let _ = std::fs::remove_file(&progress);
-    let _ = std::fs::write(output, serde_json::to_vec(&res).unwrap_or_default());
+    // Must be a new file: never write through something planted at that name.
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(output) {
+        let _ = std::io::Write::write_all(&mut f, &serde_json::to_vec(&res).unwrap_or_default());
+    }
 }
 
 #[cfg(windows)]
 mod platform {
-    use super::{commands_for, Action, Outcome};
+    use super::{commands_for, Action, Done, Outcome};
+    use crate::tweaks::{self, Cmd, Step};
     use crate::catalog;
     use std::os::windows::process::CommandExt;
     use windows::core::PCWSTR;
@@ -509,39 +613,23 @@ mod platform {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn apply_one(a: &Action) -> Result<Option<u64>, String> {
+    pub fn apply_one(a: &Action) -> Result<Done, String> {
+        let freed = |f: u64| Done { freed: Some(f), note: None };
         match a {
-            Action::Clean { path, .. } => crate::storage::clean_contents(path).map(Some),
-            Action::Trash { path, .. } => trash(path).map(Some),
-            Action::EmptyBin => empty_bin().map(Some),
-            Action::RestorePoint => crate::deep::create_restore_point().map(|_| None),
-            Action::EnableProtection => crate::deep::enable_protection().map(|_| None),
-            other => apply_plain(other).map(|_| None),
+            Action::Clean { path, .. } => crate::storage::clean_contents(path).map(freed),
+            Action::Trash { path, permanent, .. } => crate::files::trash(path, *permanent).map(freed),
+            Action::Move { path, dest, .. } => crate::files::move_to(path, dest).map(|_| Done::default()),
+            Action::EmptyBin => empty_bin().map(freed),
+            Action::RemoveWindowsOld => crate::care::remove_windows_old().map(freed),
+            Action::RestorePoint => crate::deep::create_restore_point().map(|_| Done::default()),
+            Action::EnableProtection => crate::deep::enable_protection().map(|_| Done::default()),
+            Action::Trim => crate::care::trim().map(|_| Done::default()),
+            Action::Repair { what } => crate::care::repair(what).map(|n| Done { freed: None, note: Some(n) }),
+            Action::Program { id, quiet, .. } => crate::programs::uninstall(id, *quiet).map(|_| Done::default()),
+            Action::Leftover { item } => crate::leftovers::remove(item),
+            Action::Upgrade { id, .. } => crate::setup::upgrade(id).map(|_| Done::default()),
+            other => apply_plain(other).map(|_| Done::default()),
         }
-    }
-
-    /// Moves a file or folder to the Recycle Bin. Returns its size.
-    fn trash(path: &str) -> Result<u64, String> {
-        use windows::Win32::UI::Shell::{SHFileOperationW, SHFILEOPSTRUCTW};
-        let p = std::path::Path::new(path);
-        if !p.is_absolute() || p.parent().is_none() || catalog::is_windows_path(path) {
-            return Err("Toto do Koša nepresuniem.".into());
-        }
-        let size = if p.is_dir() { crate::storage::folder_size(p) } else { p.metadata().map(|m| m.len()).unwrap_or(0) };
-        // Double-NUL terminated list with one path.
-        let mut from: Vec<u16> = path.encode_utf16().collect();
-        from.extend([0, 0]);
-        let mut op = SHFILEOPSTRUCTW {
-            wFunc: 3, // FO_DELETE
-            pFrom: PCWSTR(from.as_ptr()),
-            fFlags: (0x40 | 0x10 | 0x04 | 0x400) as u16, // ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
-            ..Default::default()
-        };
-        let r = unsafe { SHFileOperationW(&mut op) };
-        if r != 0 || p.exists() {
-            return Err(format!("Nepodarilo sa presunúť do Koša (kód {r}). Možno je súbor otvorený."));
-        }
-        Ok(size)
     }
 
     /// Empties the Recycle Bin on all drives. Returns how much it held.
@@ -562,36 +650,14 @@ mod platform {
                 if cmds.is_empty() {
                     return Err("Neznáma zmena.".into());
                 }
-                for c in cmds {
-                    // Registry changes go through the API (reg.exe is blocked for some keys).
-                    if c.exe == "regfield" {
-                        match crate::regw::set_field(&c.args[0], &c.args[1], &c.args[2], &c.args[3]) {
-                            Ok(()) => continue,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    if c.exe == "reg" {
-                        if let Some(op) = crate::regw::parse(&c.args) {
-                            match crate::regw::run(&op) {
-                                Ok(()) => continue,
-                                Err(_) if c.ignore_err => continue,
-                                Err(e) => return Err(e),
-                            }
-                        }
-                    }
-                    let o = std::process::Command::new(c.exe)
-                        .args(&c.args)
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output()
-                        .map_err(|e| e.to_string())?;
-                    if !o.status.success() && !c.ignore_err {
-                        let msg = crate::autostart::decode(&o.stderr);
-                        let msg = if msg.trim().is_empty() {
-                            crate::autostart::decode(&o.stdout)
-                        } else {
-                            msg
-                        };
-                        return Err(msg.trim().lines().last().unwrap_or("Nepodarilo sa.").to_string());
+                cmds.iter().try_for_each(run_cmd)
+            }
+            Action::Revert { key, prev, .. } => {
+                let t = tweaks::find(key).ok_or("Neznáma zmena.")?;
+                for s in tweaks::revert_steps(t, prev) {
+                    match s {
+                        Step::Write { key, name, raw } => crate::regw::write_raw(key, name, &raw)?,
+                        Step::Run(c) => run_cmd(&c)?,
                     }
                 }
                 Ok(())
@@ -605,9 +671,6 @@ mod platform {
                 }
                 crate::setup::run(id, *install)
             }
-            Action::Clean { .. } | Action::Trash { .. } | Action::EmptyBin | Action::RestorePoint | Action::EnableProtection => {
-                Err("Nečakaná akcia.".into())
-            }
             Action::RestartExplorer => {
                 let _ = std::process::Command::new("taskkill")
                     .args(["/F", "/IM", "explorer.exe"])
@@ -620,7 +683,35 @@ mod platform {
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             }
+            _ => Err("Nečakaná akcia.".into()),
         }
+    }
+
+    /// One command of a setting change.
+    fn run_cmd(c: &Cmd) -> Result<(), String> {
+        // Registry changes go through the API (reg.exe is blocked for some keys).
+        if c.exe == "regfield" {
+            return crate::regw::set_field(&c.args[0], &c.args[1], &c.args[2], &c.args[3]);
+        }
+        if c.exe == "reg" {
+            if let Some(op) = crate::regw::parse(&c.args) {
+                return match crate::regw::run(&op) {
+                    Err(_) if c.ignore_err => Ok(()),
+                    r => r,
+                };
+            }
+        }
+        let o = std::process::Command::new(c.exe)
+            .args(&c.args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !o.status.success() && !c.ignore_err {
+            let msg = crate::autostart::decode(&o.stderr);
+            let msg = if msg.trim().is_empty() { crate::autostart::decode(&o.stdout) } else { msg };
+            return Err(msg.trim().lines().last().unwrap_or("Nepodarilo sa.").to_string());
+        }
+        Ok(())
     }
 
     fn launch(path: &str) -> Result<(), String> {
@@ -636,7 +727,7 @@ mod platform {
     }
 
     fn kill(pid: u32, exe: &str) -> Result<(), String> {
-        if pid <= 4 || pid == std::process::id() || catalog::is_system_name(exe) {
+        if pid <= 4 || pid == std::process::id() {
             return Err("Toto je súčasť Windowsu, tú neukončím.".into());
         }
         unsafe {
@@ -659,7 +750,7 @@ mod platform {
             if !same {
                 return Err("Proces sa medzitým zmenil, obnov zoznam.".into());
             }
-            if catalog::is_windows_path(&String::from_utf16_lossy(&buf[..len as usize])) {
+            if catalog::is_windows_process(exe, Some(&String::from_utf16_lossy(&buf[..len as usize]))) {
                 return Err("Toto je súčasť Windowsu, tú neukončím.".into());
             }
             let h = OpenProcess(PROCESS_TERMINATE, false, pid)
@@ -702,10 +793,13 @@ mod platform {
         let tag = format!("{}-{}", std::process::id(), super::now());
         let input = dir.join(format!("whatsinside-apply-{tag}.json"));
         let output = dir.join(format!("whatsinside-result-{tag}.json"));
-        std::fs::write(&input, serde_json::to_vec(batch).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(batch).map_err(|e| e.to_string())?;
+        let sha = crate::update::sha256_hex(&bytes);
+        std::fs::write(&input, bytes).map_err(|e| e.to_string())?;
+        // The hash travels on the command line: %TEMP% is writable by any
+        // program, the elevated copy must run exactly what we wrote.
         let params = format!(
-            "--apply \"{}\" \"{}\"",
+            "--apply \"{}\" \"{}\" {sha}",
             input.to_string_lossy(),
             output.to_string_lossy()
         );
@@ -733,8 +827,12 @@ mod platform {
         }
         let res = std::fs::read(&output)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .ok_or_else(|| "Zmena s právami správcu nevrátila výsledok.".to_string());
+            .and_then(|b| serde_json::from_slice::<Vec<Outcome>>(&b).ok())
+            .ok_or_else(|| "Zmena s právami správcu nevrátila výsledok.".to_string())
+            .and_then(|r| match r.as_slice() {
+                [one] if batch.len() != 1 => Err(one.error.clone().unwrap_or_default()),
+                _ => Ok(r),
+            });
         let _ = std::fs::remove_file(&input);
         let _ = std::fs::remove_file(&output);
         res
@@ -747,7 +845,7 @@ mod platform {
     pub fn is_admin() -> bool {
         false
     }
-    pub fn apply_one(_: &Action) -> Result<Option<u64>, String> {
+    pub fn apply_one(_: &Action) -> Result<super::Done, String> {
         Err("Len na Windows.".into())
     }
     pub fn run_elevated(_: &[Action], _: usize, _: usize) -> Result<Vec<Outcome>, String> {
@@ -790,6 +888,56 @@ mod tests {
         assert_eq!(c.len(), 2);
         assert!(commands_for(&Toggle::Tweak { key: "nope".into() }, true).is_empty());
         assert!(always_admin(&Action::Startup { id: String::new(), name: String::new(), toggle: Toggle::Tweak { key: "hags".into() }, enable: true }));
+    }
+
+    #[test]
+    fn history_never_loses_what_can_be_undone() {
+        let tw = |i: usize, undone: bool| Change { toggle: Some(Toggle::Tweak { key: "tips".into() }), undone, ..Change::new(format!("t{i}"), String::new()) };
+        let mut log: Vec<Change> = (0..LOG_KEEP).map(|i| tw(i, i % 2 == 0)).collect();
+        log.extend((0..50).map(|i| Change::new(format!("kill:{i}"), String::new())));
+        trim_log(&mut log);
+        assert_eq!(log.len(), LOG_KEEP);
+        assert_eq!(log.iter().filter(|c| c.toggle.is_some() && !c.undone).count(), LOG_KEEP / 2);
+        // Everything still undoable: nothing is dropped even over the limit.
+        let mut log: Vec<Change> = (0..LOG_KEEP + 30).map(|i| tw(i, false)).collect();
+        trim_log(&mut log);
+        assert_eq!(log.len(), LOG_KEEP + 30);
+    }
+
+    #[test]
+    fn a_run_is_undone_as_a_whole() {
+        let mk = |id: &str, run: Option<&str>| Change {
+            toggle: Some(Toggle::Tweak { key: id.into() }),
+            enabled: true,
+            run: run.map(String::from),
+            prev: Some(vec![tweaks::Prev::default()]),
+            ..Change::new(id.into(), String::new())
+        };
+        let mut log = vec![mk("tips", Some("r1")), mk("ad_id", Some("r1")), Change { run: Some("r1".into()), ..Change::new("clean:x".into(), String::new()) }, mk("ad_id", None), mk("file_ext", Some("r2"))];
+        // ad_id was changed again by hand afterwards, so the run leaves it alone.
+        assert_eq!(undoable(&log, "r1"), [0]);
+        assert!(matches!(inverse(&log[0]), Some(Action::Revert { ref key, .. }) if key == "tips"));
+        assert!(inverse(&log[2]).is_none());
+        log[0].undone = true;
+        assert!(undoable(&log, "r1").is_empty());
+        // Entries from older versions have no `prev`: undo falls back to the switch.
+        let old = Change { prev: None, ..mk("tips", None) };
+        assert!(matches!(inverse(&old), Some(Action::Startup { enable: false, .. })));
+    }
+
+    #[test]
+    fn a_changed_batch_does_not_run() {
+        let dir = std::env::temp_dir();
+        let (i, o) = (dir.join(format!("wi-b-{}.json", std::process::id())), dir.join(format!("wi-o-{}.json", std::process::id())));
+        let _ = std::fs::remove_file(&o);
+        std::fs::write(&i, b"[]").unwrap();
+        run_batch(&i.to_string_lossy(), &o.to_string_lossy(), "0000");
+        let r: Vec<Outcome> = serde_json::from_slice(&std::fs::read(&o).unwrap()).unwrap();
+        assert!(r.len() == 1 && !r[0].ok);
+        let _ = std::fs::remove_file(&o);
+        run_batch(&i.to_string_lossy(), &o.to_string_lossy(), &crate::update::sha256_hex(b"[]"));
+        assert_eq!(std::fs::read(&o).unwrap(), b"[]");
+        let _ = (std::fs::remove_file(&i), std::fs::remove_file(&o));
     }
 
     #[test]

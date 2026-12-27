@@ -310,7 +310,7 @@ fn run(st: &Arc<Mutex<Status>>, exe: &str, label: &str, seconds: u32, delay: u32
     let _ = std::fs::remove_file(&csv);
     let frames = parse_csv(&text);
     let (avg_fps, low1, low01, frametime, cpu_busy, gpu_busy, bound) = stats(&frames).ok_or(
-        "Nezachytil som dosť snímkov. Bola hra spustená a mala si ju počas merania v popredí?",
+        "Nezachytil som dosť snímkov. Bola hra počas merania spustená a v popredí?",
     )?;
     let samples = samples.lock().map(|s| s.clone()).unwrap_or_default();
     let r = Run {

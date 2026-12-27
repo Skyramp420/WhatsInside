@@ -412,6 +412,41 @@ pub fn is_windows_path(path: &str) -> bool {
     p.starts_with(&(windir + "\\")) || p.starts_with(r"\systemroot\")
 }
 
+/// Folders inside C:\Windows that any program can write to, so being there
+/// says nothing about belonging to Windows.
+pub fn is_writable_windows_path(path: &str) -> bool {
+    let p = path.to_lowercase();
+    [r"\windows\temp\", r"\windows\tasks\", r"\windows\tracing\", r"\spool\drivers\color\"].iter().any(|d| p.contains(d))
+}
+
+/// Defender lives outside C:\Windows.
+fn is_defender_path(path: &str) -> bool {
+    let p = path.to_lowercase();
+    p.contains(r"\programdata\microsoft\windows defender\platform\")
+        || p.contains(r"\program files\windows defender\")
+        || p.contains(r"\program files\windows defender advanced threat protection\")
+}
+
+/// Really a part of Windows: when we can see the path, it decides. The name
+/// alone counts only for protected processes whose path Windows won't tell.
+pub fn is_windows_process(exe: &str, path: Option<&str>) -> bool {
+    match path.filter(|p| !p.is_empty()) {
+        Some(p) => (is_windows_path(p) && !is_writable_windows_path(p)) || is_defender_path(p),
+        None => is_system_name(exe),
+    }
+}
+
+/// Uses the name of a Windows process but runs from somewhere else.
+pub fn is_impostor(exe: &str, path: Option<&str>) -> bool {
+    exe.to_lowercase().ends_with(".exe") && is_system_name(exe) && path.is_some_and(|p| !p.is_empty()) && !is_windows_process(exe, path)
+}
+
+/// Apps people may rely on right after boot, even though they aren't
+/// needed by Windows: never pre-selected for switching off.
+pub fn startup_matters(name: &str) -> bool {
+    ["MSI Afterburner / RivaTuner", "Dropbox", "Microsoft OneDrive", "Parsec", "Wallpaper Engine"].contains(&name)
+}
+
 /// Core Windows processes that we can't open as a normal user (no path),
 /// but which are obviously system.
 pub fn is_system_name(exe: &str) -> bool {
@@ -488,6 +523,21 @@ mod tests {
         assert_eq!(win_service("DiagTrack").unwrap().advice, Advice::Off);
         assert_eq!(win_service("SysMain").unwrap().advice, Advice::Keep);
         assert!(win_service("AudioSrv").is_none());
+    }
+
+    #[test]
+    fn fake_system_processes_are_not_windows() {
+        assert!(is_windows_process("svchost.exe", Some(r"C:\Windows\System32\svchost.exe")));
+        assert!(is_windows_process("csrss.exe", None));
+        assert!(!is_windows_process("svchost.exe", Some(r"C:\Users\a\AppData\Local\Temp\svchost.exe")));
+        assert!(!is_windows_process("x.exe", Some(r"C:\Windows\Temp\x.exe")));
+        assert!(is_impostor("svchost.exe", Some(r"C:\Users\a\svchost.exe")));
+        assert!(!is_impostor("MsMpEng.exe", Some(r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18\MsMpEng.exe")));
+        assert!(!is_impostor("discord.exe", Some(r"C:\Users\a\discord.exe")));
+        assert!(startup_matters("MSI Afterburner / RivaTuner"));
+        for n in ["MSI Afterburner / RivaTuner", "Dropbox", "Microsoft OneDrive", "Parsec", "Wallpaper Engine"] {
+            assert!(APPS.iter().any(|a| a.name == n), "{n}");
+        }
     }
 
     #[test]

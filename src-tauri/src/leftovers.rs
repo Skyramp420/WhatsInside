@@ -414,13 +414,12 @@ pub fn orphan_folders(installed: &[Program], used: &[String], roots: &[(PathBuf,
     found
         .into_par_iter()
         .filter_map(|(path, name, data)| {
-            let i = crate::storage::folder_info(&path);
-            let days = i.newest.and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() / 86_400).unwrap_or(0);
+            // Data of an unknown app: only when it's big and long untouched.
+            let i = if data { crate::storage::unused_info(&path, std::time::SystemTime::now() - std::time::Duration::from_secs(365 * 86_400))? } else { crate::storage::folder_info(&path) };
             let (sure, why) = if i.files == 0 {
                 ("sure", "Prázdny priečinok.")
             } else if data {
-                // Data of an unknown app: only when it's big and long untouched.
-                if i.size < 50 << 20 || days <= 365 {
+                if i.size < 50 << 20 {
                     return None;
                 }
                 ("maybe", "Dáta appky, ktorú medzi nainštalovanými nevidím. Viac ako rok sa v nich nič nezmenilo.")

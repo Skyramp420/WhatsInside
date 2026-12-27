@@ -685,7 +685,22 @@ pub struct FolderInfo {
 
 /// Follows no links; subfolders are read in parallel.
 pub fn folder_info(p: &Path) -> FolderInfo {
+    walk_info(p, None, &AtomicBool::new(false))
+}
+
+/// Same, but gives up (None) at the first file newer than `cutoff`. Folders
+/// in use have one near the top, so big ones don't get read to the end.
+pub fn unused_info(p: &Path, cutoff: SystemTime) -> Option<FolderInfo> {
+    let stop = AtomicBool::new(false);
+    let i = walk_info(p, Some(cutoff), &stop);
+    (!stop.load(Relaxed)).then_some(i)
+}
+
+fn walk_info(p: &Path, cutoff: Option<SystemTime>, stop: &AtomicBool) -> FolderInfo {
     let mut i = FolderInfo::default();
+    if stop.load(Relaxed) {
+        return i;
+    }
     let Ok(rd) = std::fs::read_dir(p) else { return i };
     let mut dirs = Vec::new();
     for e in rd.flatten() {
@@ -697,13 +712,17 @@ pub fn folder_info(p: &Path) -> FolderInfo {
                 if let Ok(m) = e.metadata() {
                     i.size += m.len();
                     i.newest = i.newest.max(m.modified().ok());
+                    if cutoff.is_some() && i.newest > cutoff {
+                        stop.store(true, Relaxed);
+                        return i;
+                    }
                 }
                 let n = e.file_name().to_string_lossy().to_lowercase();
                 i.programs |= n.ends_with(".exe") || n.ends_with(".dll");
             }
         }
     }
-    dirs.into_par_iter().map(|d| folder_info(&d)).collect::<Vec<_>>().into_iter().fold(i, |a, b| FolderInfo {
+    dirs.into_par_iter().map(|d| walk_info(&d, cutoff, stop)).collect::<Vec<_>>().into_iter().fold(i, |a, b| FolderInfo {
         size: a.size + b.size,
         files: a.files + b.files,
         newest: a.newest.max(b.newest),
@@ -2082,6 +2101,18 @@ mod tests {
         assert!(match_cache(r"c:\users\a\videos", "videos").is_none());
         // Every quick-check label must exist as a rule (expect() would panic otherwise).
         assert!(!quick_check_paths().is_empty());
+    }
+
+    #[test]
+    fn unused_folders_have_nothing_new() {
+        let base = std::env::temp_dir().join(format!("wi-un-{}", std::process::id()));
+        fs::create_dir_all(base.join("a/b")).unwrap();
+        fs::write(base.join("a/b/x"), vec![0u8; 10]).unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        assert!(unused_info(&base, SystemTime::now() - hour).is_none());
+        assert_eq!(unused_info(&base, SystemTime::now() + hour).unwrap().size, 10);
+        assert_eq!(folder_info(&base).files, 1);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

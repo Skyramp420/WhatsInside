@@ -162,6 +162,10 @@ pub struct Update {
     pub available: String,
 }
 
+/// winget itself and the runtime our window runs on. Both update on their
+/// own, and replacing them mid-update would cut us off.
+const SELF_UPDATING: &[&str] = &["Microsoft.AppInstaller", "Microsoft.EdgeWebView2Runtime"];
+
 /// Reads the table `winget upgrade` prints. Its headers are translated, so
 /// columns are found by position: a column starts where the header has a
 /// word and every row has a gap right before it.
@@ -191,7 +195,7 @@ pub fn parse_upgrades(out: &str) -> Vec<Update> {
     rows.iter()
         .map(|r| Update { name: cell(r, 0), id: cell(r, 1), current: cell(r, 2), available: cell(r, 3) })
         // A shortened id (…) can't be used, the last line is a summary.
-        .filter(|u| safe_id(&u.id) && u.available.chars().any(|c| c.is_ascii_digit()))
+        .filter(|u| safe_id(&u.id) && u.available.chars().any(|c| c.is_ascii_digit()) && !SELF_UPDATING.contains(&u.id.as_str()))
         .collect()
 }
 
@@ -320,6 +324,8 @@ mod tests {
         assert_eq!(u.len(), 2, "{u:?}");
         assert_eq!((u[0].id.as_str(), u[0].name.as_str()), ("Mozilla.Firefox", "Mozilla Firefox (x64 sk)"));
         assert_eq!((u[1].current.as_str(), u[1].available.as_str()), ("8.6.1", "8.8"));
+        let own = "Name          Id                     Version Available Source\n---------------------------------------------------------\nApp Installer Microsoft.AppInstaller 1.26    1.29      winget\n7-Zip         7zip.7zip              24.08   25.01     winget\n";
+        assert_eq!(parse_upgrades(own).iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["7zip.7zip"]);
         assert!(parse_upgrades("No installed package found matching input criteria.").is_empty());
         assert!(safe_id("Notepad++.Notepad++") && !safe_id("a.b --override x") && !safe_id("--all.x"));
     }

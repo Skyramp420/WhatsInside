@@ -115,6 +115,19 @@ jobs:
           "| whatsinside.exe | {0:N1} MB |" -f ($exe.Length / 1MB) | Out-File $env:GITHUB_STEP_SUMMARY -Append
           "| $($setup.Name) | {0:N1} MB |" -f ($setup.Length / 1MB) | Out-File $env:GITHUB_STEP_SUMMARY -Append
 
+      # The real app on a real Windows: window, page, single instance, watching.
+      - name: App starts
+        shell: pwsh
+        timeout-minutes: 6
+        run: ./tools/smoke.ps1
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke${{ inputs.test_signing && '-test-podpisu' || '' }}
+          path: smoke.png
+          if-no-files-found: ignore
+
       # Every push: downloadable from the Actions run page.
       - uses: actions/upload-artifact@v4
         with:

@@ -5,3 +5,4 @@ node_modules/
 whatsinside-report.json
 src-tauri/bin/
 sign.json
+smoke.png
